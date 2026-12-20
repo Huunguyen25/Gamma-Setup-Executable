@@ -1,0 +1,558 @@
+using System;
+using System.IO;
+using System.Linq;
+using System.Net;
+using System.Net.Http;
+using System.Collections.Concurrent;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Threading;
+using System.Threading.Tasks;
+using System.Web.Script.Serialization;
+
+sealed class LiveProgressEvent
+{
+    public int StepIndex;
+    public int TotalSteps = 5;
+    public string Title;
+    public string Detail;
+    public int Percent = -1; // -1 = indeterminate (never fake percent!)
+    public double BytesPerSecond;
+    public TimeSpan? Eta;
+}
+
+sealed class ManualDownloadItem
+{
+    public string Name;
+    public string FileName;
+    public string Url;
+    public string Reason;
+}
+
+sealed class LiveInstallOutcome
+{
+    public bool Succeeded;
+    public bool MissingFullSevenZip;
+    public string InstallRoot;
+    public string Summary;
+    public int InstalledMods;
+    public int SkippedMods;
+    public int ManualCount { get { return ManualDownloads.Count; } }
+    public List<ManualDownloadItem> ManualDownloads = new List<ManualDownloadItem>();
+    public List<string> Warnings = new List<string>();
+}
+
+sealed class LiveInstaller
+{
+    readonly string sevenZrPath;
+    readonly HttpClient http;
+    readonly HashSet<string> allowedHosts = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+    {
+        "stalker-gamma.com",
+        "raw.githubusercontent.com",
+        "github.com",
+        "codeload.github.com",
+        "objects.githubusercontent.com",
+        "www.moddb.com",
+        "moddb.com"
+    };
+
+    public LiveInstaller(string sevenZrPath, HttpClient httpClient = null)
+    {
+        this.sevenZrPath = Path.GetFullPath(sevenZrPath);
+        if (httpClient != null)
+        {
+            this.http = httpClient;
+        }
+        else
+        {
+            var handler = new HttpClientHandler { AllowAutoRedirect = true, AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate };
+            this.http = new HttpClient(handler) { Timeout = Timeout.InfiniteTimeSpan };
+            this.http.DefaultRequestHeaders.TryAddWithoutValidation("User-Agent", "GammaSetup-Independent/1.0");
+        }
+    }
+
+    public static string TryFindLocalAnomaly(string installRoot, string cacheDir, string explicitPath)
+    {
+        var candidates = new List<string>();
+        if (!String.IsNullOrEmpty(explicitPath)) candidates.Add(explicitPath);
+        if (!String.IsNullOrEmpty(installRoot)) candidates.Add(Path.Combine(installRoot, Catalog.BaseName));
+        if (!String.IsNullOrEmpty(cacheDir))
+        {
+            candidates.Add(Path.Combine(cacheDir, Catalog.BaseName));
+            candidates.Add(Path.Combine(cacheDir, Catalog.BaseHash));
+        }
+        string downloads = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads");
+        if (Directory.Exists(downloads))
+        {
+            candidates.Add(Path.Combine(downloads, Catalog.BaseName));
+            candidates.Add(Path.Combine(downloads, "Anomaly-1.5.3-Full.7z"));
+        }
+        foreach (var path in candidates)
+        {
+            if (File.Exists(path)) return path;
+        }
+        return null;
+    }
+
+    async Task DownloadToFileAsync(
+        string url,
+        string destPath,
+        string label,
+        int stepIndex,
+        long expectedSize,
+        CancellationToken token,
+        Action<LiveProgressEvent> progress)
+    {
+        Uri uri;
+        Guard.Require(Uri.TryCreate(url, UriKind.Absolute, out uri) && uri.Scheme == "https" && allowedHosts.Contains(uri.Host),
+            "Blocked unauthorized download host: " + url);
+
+        Directory.CreateDirectory(Path.GetDirectoryName(destPath));
+        string part = destPath + ".part";
+        long existing = File.Exists(part) ? new FileInfo(part).Length : 0;
+
+        using (var timeout = CancellationTokenSource.CreateLinkedTokenSource(token))
+        {
+            timeout.CancelAfter(TimeSpan.FromSeconds(60));
+            using (var req = new HttpRequestMessage(HttpMethod.Get, url))
+            {
+                if (existing > 0) req.Headers.Range = new System.Net.Http.Headers.RangeHeaderValue(existing, null);
+                using (var resp = await http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, timeout.Token).ConfigureAwait(false))
+                {
+                    bool resumed = resp.StatusCode == HttpStatusCode.PartialContent && existing > 0;
+                    if (!resumed && resp.StatusCode == HttpStatusCode.RequestedRangeNotSatisfiable)
+                    {
+                        if (File.Exists(part)) File.Delete(part);
+                        existing = 0;
+                        await DownloadToFileAsync(url, destPath, label, stepIndex, expectedSize, token, progress).ConfigureAwait(false);
+                        return;
+                    }
+                    Guard.Require(resumed || resp.StatusCode == HttpStatusCode.OK, "Server returned " + (int)resp.StatusCode + " for " + label);
+
+                    long total = expectedSize > 0 ? expectedSize : (resp.Content.Headers.ContentLength ?? -1);
+                    if (resumed && resp.Content.Headers.ContentRange != null && resp.Content.Headers.ContentRange.Length.HasValue)
+                        total = resp.Content.Headers.ContentRange.Length.Value;
+
+                    long received = resumed ? existing : 0;
+                    long sessionBytes = 0;
+                    var sw = Stopwatch.StartNew();
+                    var mode = resumed ? FileMode.Append : FileMode.Create;
+
+                    using (var input = await resp.Content.ReadAsStreamAsync().ConfigureAwait(false))
+                    using (var output = new FileStream(part, mode, FileAccess.Write, FileShare.None))
+                    {
+                        var buffer = new byte[131072];
+                        int n;
+                        long lastTick = 0;
+                        while ((n = await input.ReadAsync(buffer, 0, buffer.Length, timeout.Token).ConfigureAwait(false)) > 0)
+                        {
+                            timeout.CancelAfter(TimeSpan.FromSeconds(60));
+                            await output.WriteAsync(buffer, 0, n, token).ConfigureAwait(false);
+                            received += n;
+                            sessionBytes += n;
+                            if (progress != null && sw.ElapsedMilliseconds - lastTick >= 200)
+                            {
+                                lastTick = sw.ElapsedMilliseconds;
+                                double speed = sessionBytes / Math.Max(0.1, sw.Elapsed.TotalSeconds);
+                                int pct = total > 0 ? (int)Math.Min(100, (received * 100L) / total) : -1;
+                                TimeSpan? eta = (total > 0 && speed > 0 && received <= total)
+                                    ? (TimeSpan?)TimeSpan.FromSeconds((total - received) / speed)
+                                    : null;
+                                progress(new LiveProgressEvent
+                                {
+                                    StepIndex = stepIndex,
+                                    Title = label,
+                                    Detail = StoragePreflight.FormatBytes(received) + (total > 0 ? " / " + StoragePreflight.FormatBytes(total) : ""),
+                                    Percent = pct,
+                                    BytesPerSecond = speed,
+                                    Eta = eta
+                                });
+                            }
+                        }
+                    }
+                    if (expectedSize > 0)
+                        Guard.Require(received == expectedSize, "Downloaded size mismatch for " + label + " (" + received + " vs " + expectedSize + ").");
+                }
+            }
+        }
+        if (File.Exists(destPath)) File.Delete(destPath);
+        File.Move(part, destPath);
+    }
+
+    async Task<string> FetchStringAsync(string url, CancellationToken token)
+    {
+        using (var timeout = CancellationTokenSource.CreateLinkedTokenSource(token))
+        {
+            timeout.CancelAfter(TimeSpan.FromSeconds(45));
+            using (var resp = await http.GetAsync(url, timeout.Token).ConfigureAwait(false))
+            {
+                Guard.Require(resp.IsSuccessStatusCode, "Server returned " + (int)resp.StatusCode + " for " + url);
+                return await resp.Content.ReadAsStringAsync().ConfigureAwait(false);
+            }
+        }
+    }
+
+    void CopyDirectory(string source, string dest, bool overwrite, CancellationToken token)
+    {
+        if (!Directory.Exists(source)) return;
+        foreach (var file in SevenZip.Files(source))
+        {
+            token.ThrowIfCancellationRequested();
+            string rel = file.Substring(source.Length + 1);
+            string target = Guard.Child(dest, rel);
+            Directory.CreateDirectory(Path.GetDirectoryName(target));
+            File.Copy(file, target, overwrite);
+        }
+    }
+
+    void ExtractModSelections(string extractedDir, string modsRoot, Mod mod, CancellationToken token)
+    {
+        string folder = Guard.Child(modsRoot, mod.Folder);
+        Directory.CreateDirectory(folder);
+        foreach (var selection in mod.Selections)
+        {
+            string source = selection == "0" ? extractedDir : Path.Combine(extractedDir, selection.Replace('/', Path.DirectorySeparatorChar));
+            if (!Directory.Exists(source))
+            {
+                // Handle GitHub commit zip top-level wrapper folder (e.g. repo-main/Selection).
+                var tops = Directory.EnumerateDirectories(extractedDir).ToArray();
+                if (tops.Length == 1)
+                    source = selection == "0" ? tops[0] : Path.Combine(tops[0], selection.Replace('/', Path.DirectorySeparatorChar));
+            }
+            if (!Directory.Exists(source)) continue;
+
+            bool hasGameData = Directory.Exists(Path.Combine(source, "gamedata"));
+            if (!hasGameData && selection != "0")
+            {
+                CopyDirectory(source, Path.Combine(folder, "gamedata"), true, token);
+            }
+            else if (hasGameData)
+            {
+                foreach (string part in new[] { "gamedata", "db", "appdata", "fomod" })
+                {
+                    string child = Path.Combine(source, part);
+                    if (Directory.Exists(child))
+                        CopyDirectory(child, Path.Combine(folder, part), true, token);
+                }
+            }
+            else
+            {
+                CopyDirectory(source, folder, true, token);
+            }
+        }
+        if (Directory.Exists(folder) && SevenZip.Files(folder).Any())
+            File.WriteAllLines(Path.Combine(folder, "meta.ini"), new[] { "[General]", "url=" + mod.Source, "repository=Other" });
+    }
+
+    public async Task<LiveInstallOutcome> RunAsync(
+        string installRoot,
+        string cacheDir,
+        string localAnomalyPath,
+        CacheMode cacheMode,
+        CancellationToken token,
+        Action<LiveProgressEvent> progress)
+    {
+        installRoot = Path.GetFullPath(installRoot);
+        cacheDir = Path.GetFullPath(cacheDir);
+        string anomalyDir = Path.Combine(installRoot, "Anomaly");
+        string gammaDir = Path.Combine(installRoot, "GAMMA");
+        string modsDir = Path.Combine(gammaDir, "mods");
+        string dlDir = Path.Combine(cacheDir, "downloads");
+        string workDir = Path.Combine(cacheDir, "work");
+        Directory.CreateDirectory(installRoot);
+        Directory.CreateDirectory(dlDir);
+        Directory.CreateDirectory(modsDir);
+
+        var extractor = new SevenZip(sevenZrPath);
+        var outcome = new LiveInstallOutcome { InstallRoot = installRoot };
+
+        // Step 1: Anomaly 1.5.3
+        progress(new LiveProgressEvent { StepIndex = 1, Title = "Checking Anomaly 1.5.3", Detail = "Looking for a local copy or downloading from ModDB…", Percent = -1 });
+        string anomalyArchive = TryFindLocalAnomaly(installRoot, cacheDir, localAnomalyPath);
+        bool anomalyReady = File.Exists(Path.Combine(anomalyDir, "bin", "AnomalyDX11.exe"));
+        if (!anomalyReady)
+        {
+            bool haveValidAnomaly = false;
+            if (anomalyArchive != null && File.Exists(anomalyArchive))
+            {
+                progress(new LiveProgressEvent { StepIndex = 1, Title = "Verifying Anomaly 1.5.3", Detail = Path.GetFileName(anomalyArchive), Percent = -1 });
+                haveValidAnomaly = Guard.Digest(anomalyArchive, token).Equals(Catalog.BaseHash, StringComparison.OrdinalIgnoreCase);
+            }
+            if (!haveValidAnomaly)
+            {
+                string pageHtml = "";
+                try { pageHtml = await FetchStringAsync(Catalog.BaseModDbUrl, token).ConfigureAwait(false); } catch { }
+                var res = ModDbResolver.ParseDownloadPage(Catalog.BaseModDbUrl, pageHtml, Catalog.BaseName);
+                if (res.Status == SourceResolutionStatus.Resolved)
+                {
+                    try
+                    {
+                        anomalyArchive = Path.Combine(dlDir, Catalog.BaseName);
+                        await DownloadToFileAsync(res.DirectDownloadUrl, anomalyArchive, "Downloading Anomaly 1.5.3", 1, -1, token, progress).ConfigureAwait(false);
+                        haveValidAnomaly = Guard.Digest(anomalyArchive, token).Equals(Catalog.BaseHash, StringComparison.OrdinalIgnoreCase);
+                    }
+                    catch (OperationCanceledException) { throw; }
+                    catch { haveValidAnomaly = false; }
+                }
+                if (!haveValidAnomaly)
+                {
+                    outcome.ManualDownloads.Add(new ManualDownloadItem
+                    {
+                        Name = "S.T.A.L.K.E.R. Anomaly 1.5.3",
+                        FileName = Catalog.BaseName,
+                        Url = Catalog.BaseModDbUrl,
+                        Reason = "ModDB requires a quick browser click to start the download."
+                    });
+                    outcome.Summary = "Download Anomaly 1.5.3 in your browser, save it to your Downloads folder, then click Install again.";
+                    return outcome;
+                }
+            }
+            progress(new LiveProgressEvent { StepIndex = 1, Title = "Extracting Anomaly 1.5.3", Detail = "This takes a few minutes…", Percent = -1 });
+            if (Directory.Exists(anomalyDir)) Directory.Delete(anomalyDir, true);
+            extractor.Extract(anomalyArchive, Catalog.BaseHash, anomalyDir, 40L * 1024 * 1024 * 1024, token);
+            if (cacheMode == CacheMode.Minimal && !String.Equals(anomalyArchive, localAnomalyPath, StringComparison.OrdinalIgnoreCase))
+            {
+                try { File.Delete(anomalyArchive); } catch { }
+            }
+        }
+
+        // Step 2: Mod Organizer 2 v2.5.2
+        progress(new LiveProgressEvent { StepIndex = 2, Title = "Setting up Mod Organizer 2", Detail = "Checking local MO2 or downloading from GitHub…", Percent = -1 });
+        if (!File.Exists(Path.Combine(gammaDir, "ModOrganizer.exe")))
+        {
+            string mo2Archive = Path.Combine(dlDir, Catalog.Mo2AssetName);
+            if (!File.Exists(mo2Archive) || new FileInfo(mo2Archive).Length != Catalog.Mo2AssetSizeBytes)
+            {
+                string mo2Url = "https://github.com/ModOrganizer2/modorganizer/releases/download/v2.5.2/" + Catalog.Mo2AssetName;
+                await DownloadToFileAsync(mo2Url, mo2Archive, "Downloading Mod Organizer 2", 2, Catalog.Mo2AssetSizeBytes, token, progress).ConfigureAwait(false);
+            }
+            string mo2Sha = Guard.Digest(mo2Archive, token);
+            string mo2Temp = Path.Combine(workDir, "mo2");
+            if (Directory.Exists(mo2Temp)) Directory.Delete(mo2Temp, true);
+            progress(new LiveProgressEvent { StepIndex = 2, Title = "Extracting Mod Organizer 2", Detail = "Setting up portable instance…", Percent = -1 });
+            extractor.Extract(mo2Archive, mo2Sha, mo2Temp, 2L * 1024 * 1024 * 1024, token);
+            CopyDirectory(mo2Temp, gammaDir, true, token);
+            try { Directory.Delete(mo2Temp, true); } catch { }
+        }
+
+        // Step 3: Live GAMMA mod list & core GitHub repos (no RC3 archive!)
+        progress(new LiveProgressEvent { StepIndex = 3, Title = "Downloading GAMMA definitions", Detail = "Fetching live mod list and patches…", Percent = -1 });
+        string apiTsv;
+        try { apiTsv = await FetchStringAsync(ApiCatalog.Endpoint, token).ConfigureAwait(false); }
+        catch
+        {
+            apiTsv = await FetchStringAsync(Catalog.Raw + Catalog.Maker, token).ConfigureAwait(false);
+            outcome.Warnings.Add("Live GAMMA API was unavailable; used pinned GitHub mod list.");
+        }
+        string modlistTxt = await FetchStringAsync(Catalog.Raw + Catalog.Order, token).ConfigureAwait(false);
+        string defaultUserLtx = await FetchStringAsync(Catalog.Raw + Catalog.Defaults, token).ConfigureAwait(false);
+        var mods = Catalog.Parse(apiTsv);
+
+        foreach (var repo in new[] { SpecialRepos.StalkerGamma, SpecialRepos.GammaSetup, SpecialRepos.GammaLargeFilesV2 })
+        {
+            token.ThrowIfCancellationRequested();
+            string repoZip = Path.Combine(dlDir, repo.Repo + "-" + repo.CommitSha.Substring(0, 8) + ".zip");
+            if (!File.Exists(repoZip))
+                await DownloadToFileAsync(repo.ArchiveUrl, repoZip, "Downloading " + repo.Repo, 3, -1, token, progress).ConfigureAwait(false);
+            string repoSha = Guard.Digest(repoZip, token);
+            string repoOut = Path.Combine(workDir, repo.Repo);
+            if (Directory.Exists(repoOut)) Directory.Delete(repoOut, true);
+            progress(new LiveProgressEvent { StepIndex = 3, Title = "Extracting " + repo.Repo, Detail = "Applying core GAMMA files…", Percent = -1 });
+            extractor.Extract(repoZip, repoSha, repoOut, new ArchiveOptions
+            {
+                ExpandedBudget = 30L * 1024 * 1024 * 1024,
+                StripSingleTopLevel = true,
+                ExpectedTopLevel = repo.ArchivePrefix
+            }, token);
+
+            if (repo.Id == SpecialRepos.StalkerGamma.Id)
+            {
+                CopyDirectory(Path.Combine(repoOut, "G.A.M.M.A", "modpack_addons"), modsDir, true, token);
+                CopyDirectory(Path.Combine(repoOut, "G.A.M.M.A", "modpack_patches"), anomalyDir, true, token);
+            }
+            else if (repo.Id == SpecialRepos.GammaSetup.Id)
+            {
+                CopyDirectory(Path.Combine(repoOut, "modpack_addons"), modsDir, true, token);
+                CopyDirectory(Path.Combine(repoOut, "modpack_patches"), anomalyDir, true, token);
+            }
+            else if (repo.Id == SpecialRepos.GammaLargeFilesV2.Id)
+            {
+                SpecialRepos.OverlayDirectory(repoOut, modsDir, true, true, token);
+            }
+            try { Directory.Delete(repoOut, true); } catch { }
+        }
+
+        // Step 4: Individual mods (concurrent download + verify + extract)
+        int rarNeeded = mods.Count(m => !String.IsNullOrEmpty(m.Archive) && m.Archive.EndsWith(".rar", StringComparison.OrdinalIgnoreCase));
+        if (rarNeeded > 0 && !extractor.HasFullExtractor)
+        {
+            outcome.MissingFullSevenZip = true;
+            outcome.Warnings.Add(rarNeeded + " mod(s) are .rar archives and need 7-Zip installed (7-zip.org) for automatic extraction.");
+        }
+
+        var manualQueue = new ConcurrentBag<ManualDownloadItem>();
+        var downloadCache = new ConcurrentDictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        int done = 0;
+        int installedCount = 0;
+        int skippedCount = 0;
+        int totalMods = mods.Count;
+
+        // Skip placeholder records already provided by gamma_large_files_v2.
+        var realMods = mods.Where(m => !String.Equals(m.Source, Catalog.GammaLargeFilesPlaceholderUrl, StringComparison.OrdinalIgnoreCase)).ToList();
+        using (var gate = new SemaphoreSlim(4, 4))
+        {
+            var tasks = realMods.Select(async mod =>
+            {
+                await gate.WaitAsync(token).ConfigureAwait(false);
+                try
+                {
+                    token.ThrowIfCancellationRequested();
+                    string modFolder = Path.Combine(modsDir, mod.Folder);
+                    if (Directory.Exists(modFolder) && Directory.EnumerateFileSystemEntries(modFolder).Any())
+                    {
+                        Interlocked.Increment(ref skippedCount);
+                        return;
+                    }
+
+                    string rawName = !String.IsNullOrEmpty(mod.Archive) ? mod.Archive : ("mod-" + mod.Number + (mod.Source.EndsWith(".7z", StringComparison.OrdinalIgnoreCase) ? ".7z" : ".zip"));
+                    string fileName = Guard.Relative(Path.GetFileName(rawName));
+                    string localArchive = Path.Combine(dlDir, fileName);
+
+                    if (!downloadCache.TryGetValue(mod.Source, out _))
+                    {
+                        if (!File.Exists(localArchive))
+                        {
+                            string downloadUrl = mod.Source;
+                            if (mod.Provider == ModProvider.ModDb)
+                            {
+                                string html = "";
+                                try { html = await FetchStringAsync(mod.Source, token).ConfigureAwait(false); } catch { }
+                                var res = ModDbResolver.ParseDownloadPage(mod.Source, html, fileName);
+                                if (res.Status != SourceResolutionStatus.Resolved)
+                                {
+                                    manualQueue.Add(new ManualDownloadItem
+                                    {
+                                        Name = mod.Name,
+                                        FileName = fileName,
+                                        Url = mod.Page ?? mod.Source,
+                                        Reason = res.Reason
+                                    });
+                                    return;
+                                }
+                                downloadUrl = res.DirectDownloadUrl;
+                            }
+                            try
+                            {
+                                await DownloadToFileAsync(downloadUrl, localArchive, mod.Name, 4, -1, token, null).ConfigureAwait(false);
+                            }
+                            catch (OperationCanceledException) { throw; }
+                            catch (Exception ex)
+                            {
+                                manualQueue.Add(new ManualDownloadItem
+                                {
+                                    Name = mod.Name,
+                                    FileName = fileName,
+                                    Url = mod.Page ?? mod.Source,
+                                    Reason = ex.Message
+                                });
+                                return;
+                            }
+                        }
+                        if (!String.IsNullOrEmpty(mod.Md5) && !Guard.Md5Digest(localArchive, token).Equals(mod.Md5, StringComparison.OrdinalIgnoreCase))
+                        {
+                            try { File.Delete(localArchive); } catch { }
+                            manualQueue.Add(new ManualDownloadItem { Name = mod.Name, FileName = fileName, Url = mod.Page ?? mod.Source, Reason = "Checksum mismatch." });
+                            return;
+                        }
+                        downloadCache[mod.Source] = localArchive;
+                    }
+
+                    string archiveToUse = downloadCache[mod.Source];
+                    var kind = SevenZip.DetectKind(archiveToUse);
+                    if (kind == ArchiveKind.Rar && !extractor.HasFullExtractor)
+                    {
+                        manualQueue.Add(new ManualDownloadItem { Name = mod.Name, FileName = fileName, Url = mod.Page ?? mod.Source, Reason = "Needs 7-Zip (7-zip.org) for .rar extraction." });
+                        return;
+                    }
+
+                    string sha = Guard.Digest(archiveToUse, token);
+                    string tempMod = Path.Combine(workDir, "m-" + mod.Number + "-" + Guid.NewGuid().ToString("N").Substring(0, 6));
+                    try
+                    {
+                        extractor.Extract(archiveToUse, sha, tempMod, 15L * 1024 * 1024 * 1024, token);
+                        ExtractModSelections(tempMod, modsDir, mod, token);
+                        Interlocked.Increment(ref installedCount);
+                    }
+                    finally
+                    {
+                        if (Directory.Exists(tempMod)) { try { Directory.Delete(tempMod, true); } catch { } }
+                    }
+                }
+                finally
+                {
+                    int cur = Interlocked.Increment(ref done);
+                    progress(new LiveProgressEvent
+                    {
+                        StepIndex = 4,
+                        Title = "Installing mods (" + cur + " / " + totalMods + ")",
+                        Detail = mod.Name,
+                        Percent = Math.Min(100, (cur * 100) / Math.Max(1, totalMods))
+                    });
+                    gate.Release();
+                }
+            }).ToArray();
+
+            await Task.WhenAll(tasks).ConfigureAwait(false);
+        }
+
+        // Step 5: Configure user.ltx + portable Mod Organizer 2 profile
+        progress(new LiveProgressEvent { StepIndex = 5, Title = "Configuring Mod Organizer 2", Detail = "Writing portable profile and settings…", Percent = 95 });
+        string userLtxPath = Path.Combine(anomalyDir, "appdata", "user.ltx");
+        Directory.CreateDirectory(Path.GetDirectoryName(userLtxPath));
+        var ltxResult = UserLtx.MergeWithOfficialDefaults(userLtxPath, defaultUserLtx, Path.Combine(cacheDir, "backups"), true);
+        Guard.AtomicWriteAllText(userLtxPath, ltxResult.MergedContent);
+
+        string profileDir = Path.Combine(gammaDir, "profiles", "G.A.M.M.A");
+        Directory.CreateDirectory(profileDir);
+        foreach (string name in Catalog.Profile(modlistTxt))
+        {
+            if (name.EndsWith("_separator", StringComparison.OrdinalIgnoreCase))
+                Directory.CreateDirectory(Guard.Child(modsDir, name));
+        }
+        File.WriteAllText(Path.Combine(profileDir, "modlist.txt"), modlistTxt);
+        File.WriteAllText(Path.Combine(profileDir, "settings.txt"), "[General]\r\nLocalSaves=false\r\nLocalSettings=true\r\nAutomaticArchiveInvalidation=false\r\n");
+        File.WriteAllText(Path.Combine(gammaDir, "portable.txt"), "");
+        string bin = anomalyDir.Replace('\\', '/') + "/bin";
+        File.WriteAllLines(Path.Combine(gammaDir, "ModOrganizer.ini"), new[]
+        {
+            "[General]", "gameName=STALKER Anomaly", "gamePath=" + Profile.GamePath(anomalyDir),
+            "selected_profile=@ByteArray(G.A.M.M.A)", "first_start=false", "version=" + Catalog.Mo2Version,
+            "[customExecutables]", "size=1", @"1\title=Anomaly (DX11)",
+            "1\\binary=\"" + bin + "/AnomalyDX11.exe\"", "1\\workingDirectory=\"" + bin + "\"",
+            @"1\arguments=", @"1\hide=false", "[Settings]", "MainWindow_executablesListBox_index=0"
+        });
+
+        File.WriteAllText(Path.Combine(installRoot, "install-live.json"),
+            new JavaScriptSerializer().Serialize(new
+            {
+                Schema = 1,
+                Revision = Catalog.Revision,
+                InstalledUtc = DateTime.UtcNow.ToString("o"),
+                InstalledMods = installedCount,
+                SkippedMods = skippedCount,
+                ManualRemaining = manualQueue.Count
+            }));
+
+        outcome.InstalledMods = installedCount;
+        outcome.SkippedMods = skippedCount;
+        outcome.ManualDownloads.AddRange(manualQueue.OrderBy(m => m.Name));
+        outcome.Succeeded = File.Exists(Path.Combine(gammaDir, "ModOrganizer.exe")) && File.Exists(Path.Combine(anomalyDir, "bin", "AnomalyDX11.exe"));
+        outcome.Summary = outcome.ManualDownloads.Count == 0
+            ? "G.A.M.M.A. is installed and ready! Click Play to launch Mod Organizer 2."
+            : "Core setup is complete (" + (installedCount + skippedCount) + " mods ready). " +
+              outcome.ManualDownloads.Count + " mod(s) need a quick manual download or 7-Zip.";
+        progress(new LiveProgressEvent { StepIndex = 5, Title = "Done", Detail = outcome.Summary, Percent = 100 });
+        return outcome;
+    }
+}

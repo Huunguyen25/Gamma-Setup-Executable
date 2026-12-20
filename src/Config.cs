@@ -232,9 +232,10 @@ static class Mo2Launcher
             return false;
         }
         string receiptPath = Path.Combine(installRoot, "install.json");
-        if (!File.Exists(receiptPath))
+        string liveReceiptPath = Path.Combine(installRoot, "install-live.json");
+        if (!File.Exists(receiptPath) && !File.Exists(liveReceiptPath))
         {
-            reason = "No verified installation receipt (install.json) found.";
+            reason = "No installation found yet.";
             return false;
         }
         string mo2 = Path.Combine(installRoot, "GAMMA", "ModOrganizer.exe");

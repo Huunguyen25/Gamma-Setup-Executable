@@ -1,18 +1,15 @@
-﻿using System;
+using System;
 using System.IO;
 using System.Linq;
 using System.Net;
 using System.Net.Http;
 using System.Drawing;
 using System.Windows.Forms;
-using System.Reflection;
 using System.Diagnostics;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Collections.Generic;
-using System.Security.Cryptography;
 using System.Text.RegularExpressions;
-using System.Web.Script.Serialization;
 
 static class Install
 {
@@ -91,13 +88,14 @@ class Wizard : Form
     readonly Panel body = new Panel { Location = new Point(38, 122), Size = new Size(694, 355) };
     readonly TextBox path = new TextBox { Text = @"C:\Games", BackColor = Card, ForeColor = Color.White, BorderStyle = BorderStyle.None, Font = new Font("Segoe UI", 12) };
     readonly Button back, next;
-    readonly Label step;
+    readonly Label step, footerNote;
     readonly List<string> recentLogs = new List<string>();
     string root, customCacheDir, archive;
-    int page;
+    int page; // 0=Home, 1=Results, 2=Progress, 3=Maintenance
+    bool showAdvanced;
     CacheMode cacheMode = CacheMode.Standard;
     CancellationTokenSource stop;
-    readonly CheckBox offline = new CheckBox { Text = "Offline • Cached/local only", ForeColor = Color.White };
+    readonly CheckBox offline = new CheckBox { Text = "Offline mode (cached/local only)", ForeColor = Color.White };
 
     public Wizard()
     {
@@ -113,18 +111,18 @@ class Wizard : Form
         Font = new Font("Segoe UI", 10);
         DoubleBuffered = true;
         LabelAt(this, "G A M M A", 85, 24, 250, 31, 17, Color.White, true);
-        LabelAt(this, "UNOFFICIAL  /  INDEPENDENT SETUP", 87, 56, 330, 19, 8, Muted, true);
+        LabelAt(this, "UNOFFICIAL  /  PLUG & PLAY SETUP", 87, 56, 330, 19, 8, Muted, true);
         step = LabelAt(this, "", 414, 33, 316, 32, 10, Gold, true);
         step.TextAlign = ContentAlignment.MiddleRight;
         Controls.Add(body);
-        LabelAt(this, "Experimental   •   Live install pending validation", 38, 499, 340, 40, 9, Muted);
-        back = ButtonAt(this, "Cancel", 386, 496, 112, 46, () =>
+        footerNote = LabelAt(this, "Independent installer  •  Beta", 38, 499, 340, 40, 9, Muted);
+        back = ButtonAt(this, "Close", 386, 496, 112, 46, () =>
         {
             if (stop != null) { stop.Cancel(); back.Enabled = false; }
             else if (page == 1 || page == 3) LocationPage();
             else Close();
         });
-        next = ButtonAt(this, "Continue", 512, 496, 220, 46, async () =>
+        next = ButtonAt(this, "Install G.A.M.M.A.   →", 512, 496, 220, 46, async () =>
         {
             try { await Advance(); }
             catch (Exception ex) { Log("ERROR: " + ex.Message); Info(ex.Message); }
@@ -161,11 +159,13 @@ class Wizard : Form
             using (var hole = new SolidBrush(Bg))
                 g.FillEllipse(hole, 48, 41, 14, 14);
             g.FillEllipse(brush, 51, 44, 8, 8);
-            g.FillRectangle(brush, 38, 95, Math.Min(3, page == 3 ? 2 : page + 1) * 231, 3);
+            int barStage = page == 0 ? 1 : (page == 2 ? 2 : 3);
+            g.FillRectangle(brush, 38, 95, barStage * 231, 3);
         }
         using (var pen = new Pen(Card, 2))
         {
-            g.DrawLine(pen, 38 + Math.Min(3, page == 3 ? 2 : page + 1) * 231, 96, 732, 96);
+            int barStage = page == 0 ? 1 : (page == 2 ? 2 : 3);
+            g.DrawLine(pen, 38 + barStage * 231, 96, 732, 96);
             g.DrawLine(pen, 38, 478, 732, 478);
         }
     }
@@ -203,7 +203,7 @@ class Wizard : Form
     {
         body.Controls.Clear();
         page = n;
-        step.Text = "0" + (n == 3 ? 2 : n + 1) + "    /    " + name;
+        step.Text = "0" + (n == 3 ? 2 : n == 1 ? 3 : n == 2 ? 2 : 1) + "    /    " + name;
         next.Text = action;
         back.Text = (n == 1 || n == 3) ? "Back" : n == 2 ? "Stop" : "Close";
         back.Enabled = true;
@@ -213,56 +213,70 @@ class Wizard : Form
     }
 
     Label preview;
+    Label detectedHint;
     void LocationPage()
     {
-        StartPage(0, "LOCATION", "Choose an install folder", "Check sources   →");
-        LabelAt(body, "Independent installer pipeline. Review sources, verify integrity, or manage maintenance.", 1, 48, 690, 34, 10, Muted);
-        var box = Put(body, new Panel { BackColor = Card }, 2, 86, 555, 46);
-        Put(box, path, 14, 11, 526, 26);
-        ButtonAt(body, "Browse…", 568, 86, 124, 46, () =>
+        StartPage(0, "SETUP", "Install G.A.M.M.A.", "Install G.A.M.M.A.   →");
+        LabelAt(body, "Pick a folder and click Install. We'll download Anomaly, Mod Organizer 2, and G.A.M.M.A. automatically.", 1, 48, 690, 40, 11, Muted);
+
+        var box = Put(body, new Panel { BackColor = Card }, 2, 98, 555, 48);
+        Put(box, path, 14, 12, 526, 26);
+        ButtonAt(body, "Browse…", 568, 98, 124, 48, () =>
         {
-            using (var dialog = new FolderBrowserDialog { Description = "Choose a parent folder for Anomaly and GAMMA", SelectedPath = path.Text })
+            using (var dialog = new FolderBrowserDialog { Description = "Choose a folder where Anomaly and GAMMA will be installed", SelectedPath = path.Text })
                 if (dialog.ShowDialog(this) == DialogResult.OK)
                     path.Text = dialog.SelectedPath;
         });
-        preview = LabelAt(body, "", 3, 142, 688, 72, 10, Mint);
+
+        preview = LabelAt(body, "", 3, 158, 688, 52, 10, Mint);
+        detectedHint = LabelAt(body, "", 3, 210, 688, 28, 9, Muted);
         UpdatePath();
 
-        ButtonAt(body, "Local Anomaly…", 3, 218, 152, 36, () =>
+        // Single clean toggle button for everything advanced!
+        ButtonAt(body, showAdvanced ? "Advanced ▴" : "Advanced ▾", 3, 246, 138, 36, () =>
         {
-            using (var dialog = new OpenFileDialog { Filter = "Anomaly archive|*.7z" })
-                if (dialog.ShowDialog(this) == DialogResult.OK) { archive = dialog.FileName; LocationPage(); }
-        });
-        LabelAt(body, archive == null ? "Optional • Select 1.5.3 .7z" : Path.GetFileName(archive), 165, 226, 230, 26, 9, Muted);
-
-        ButtonAt(body, "Cache folder…", 405, 218, 134, 36, () =>
-        {
-            using (var dialog = new FolderBrowserDialog { Description = "Optional separate download cache folder" })
-                if (dialog.ShowDialog(this) == DialogResult.OK) { customCacheDir = dialog.SelectedPath; UpdatePath(); }
-        });
-        ButtonAt(body, cacheMode == CacheMode.Standard ? "Mode: Standard" : "Mode: Minimal", 548, 218, 144, 36, () =>
-        {
-            cacheMode = cacheMode == CacheMode.Standard ? CacheMode.Minimal : CacheMode.Standard;
+            showAdvanced = !showAdvanced;
             LocationPage();
         });
 
-        Put(body, offline, 4, 268, 250, 32);
-
-        ButtonAt(body, "Verify", 3, 308, 165, 38, async () =>
-        {
-            try { await Run(true); } catch (Exception e) { Info(e.Message); }
-        });
-        ButtonAt(body, "Maintenance…", 180, 308, 165, 38, () => MaintenancePage());
-        ButtonAt(body, "Export logs", 357, 308, 155, 38, () => ExportLogs());
-
         string playReason;
         bool canPlay = Mo2Launcher.CanLaunch(TryValidatePath(), out playReason);
-        var playBtn = ButtonAt(body, "Play (MO2)", 524, 308, 168, 38, () =>
+        if (canPlay)
         {
-            string target = Install.Validate(path.Text);
-            Mo2Launcher.LaunchPortable(target);
-        }, canPlay);
-        playBtn.Enabled = canPlay;
+            ButtonAt(body, "Play G.A.M.M.A.", 152, 246, 180, 36, () =>
+            {
+                Mo2Launcher.LaunchPortable(Install.Validate(path.Text));
+            }, true);
+        }
+
+        if (showAdvanced)
+        {
+            var adv = Put(body, new Panel { BackColor = Color.FromArgb(26, 32, 33) }, 2, 290, 690, 62);
+            ButtonAt(adv, "Local Anomaly…", 6, 12, 126, 36, () =>
+            {
+                using (var dialog = new OpenFileDialog { Filter = "Anomaly archive|*.7z" })
+                    if (dialog.ShowDialog(this) == DialogResult.OK) { archive = dialog.FileName; LocationPage(); }
+            });
+            ButtonAt(adv, "Cache folder…", 138, 12, 120, 36, () =>
+            {
+                using (var dialog = new FolderBrowserDialog { Description = "Optional separate download cache folder" })
+                    if (dialog.ShowDialog(this) == DialogResult.OK) { customCacheDir = dialog.SelectedPath; UpdatePath(); }
+            });
+            ButtonAt(adv, cacheMode == CacheMode.Standard ? "Standard" : "Minimal", 264, 12, 92, 36, () =>
+            {
+                cacheMode = cacheMode == CacheMode.Standard ? CacheMode.Minimal : CacheMode.Standard;
+                LocationPage();
+            });
+            ButtonAt(adv, "Check sources", 362, 12, 114, 36, async () =>
+            {
+                try { await RunReview(false); } catch (Exception e) { Info(e.Message); }
+            });
+            ButtonAt(adv, "Verify", 482, 12, 76, 36, async () =>
+            {
+                try { await RunReview(true); } catch (Exception e) { Info(e.Message); }
+            });
+            ButtonAt(adv, "Maintenance…", 564, 12, 120, 36, () => MaintenancePage());
+        }
     }
 
     string TryValidatePath()
@@ -273,181 +287,125 @@ class Wizard : Form
 
     void UpdatePath()
     {
+        if (preview == null) return;
         try
         {
             var dir = Install.Validate(path.Text);
-            string cacheDir = ActiveCacheDir(dir);
-            var est = StoragePreflight.Evaluate(
-                dir, cacheDir, cacheMode,
-                StoragePreflight.EstimatedAnomalyDownloadBytes,
-                StoragePreflight.EstimatedAnomalyExpandedBytes,
-                StoragePreflight.EstimatedGammaModsDownloadBytes,
-                StoragePreflight.EstimatedGammaModsExpandedBytes,
-                StoragePreflight.EstimatedPeakStagingBufferBytes);
-            preview.ForeColor = est.Passed ? Mint : Gold;
-            string volText = String.Join("  |  ", est.Volumes.Select(v => v.VolumeRoot + " " + StoragePreflight.FormatBytes(v.AvailableBytes) + " free / " + StoragePreflight.FormatBytes(v.RequiredPeakBytes) + " peak"));
-            preview.Text = Path.Combine(dir, "Anomaly") + "\r\n" + Path.Combine(dir, "GAMMA") + "\r\n" +
-                volText + "   •   Cache: " + (String.IsNullOrEmpty(customCacheDir) ? ".gamma-cache" : customCacheDir);
+            var disk = new DriveInfo(Path.GetPathRoot(dir));
+            string free = StoragePreflight.FormatBytes(disk.AvailableFreeSpace);
+            preview.ForeColor = disk.AvailableFreeSpace >= 120L * 1024 * 1024 * 1024 ? Mint : Gold;
+            preview.Text = "Installs to:  " + Path.Combine(dir, "Anomaly") + "   &   " + Path.Combine(dir, "GAMMA") + "\r\n" +
+                free + " free on " + Path.GetPathRoot(dir) + "   •   " + (cacheMode == CacheMode.Standard ? "Standard (~150 GB)" : "Minimal (~100 GB)");
+
+            if (detectedHint != null)
+            {
+                string foundAnomaly = LiveInstaller.TryFindLocalAnomaly(dir, ActiveCacheDir(dir), archive);
+                bool has7z = new SevenZip(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "7zr.exe")).HasFullExtractor;
+                var notes = new List<string>();
+                if (foundAnomaly != null) notes.Add("✓ Found " + Path.GetFileName(foundAnomaly) + " (will reuse it)");
+                if (!has7z) notes.Add("Tip: install 7-Zip (7-zip.org) to auto-extract .rar mods");
+                detectedHint.ForeColor = foundAnomaly != null ? Mint : Muted;
+                detectedHint.Text = String.Join("   •   ", notes);
+            }
         }
-        catch (Exception e) { preview.ForeColor = Gold; preview.Text = e.Message; }
+        catch (Exception e)
+        {
+            preview.ForeColor = Gold;
+            preview.Text = e.Message;
+            if (detectedHint != null) detectedHint.Text = "";
+        }
     }
 
     void MaintenancePage()
     {
         string target = TryValidatePath();
-        StartPage(3, "MAINTENANCE", "Maintenance & troubleshooting", "Back to home");
-        LabelAt(body, "Safe diagnostics, cache pruning, shader cleanup, and settings backups. No automatic deletions occur without confirmation.", 2, 48, 686, 40, 10, Muted);
+        StartPage(3, "ADVANCED", "Maintenance & troubleshooting", "Back to setup");
+        LabelAt(body, "Optional tools for repairs, backups, offline bundles, and diagnostics. Nothing is deleted without confirmation.", 2, 46, 686, 36, 10, Muted);
 
-        ButtonAt(body, "Shader cache cleanup", 2, 102, 220, 42, () =>
+        ButtonAt(body, "Preview / Repair", 2, 92, 220, 40, () => PreviewAndRepair());
+        ButtonAt(body, "Shader cache cleanup", 236, 92, 220, 40, () =>
         {
             string dir = Install.Validate(path.Text);
             var previewInfo = RepairService.PreviewShaderCacheCleanup(dir);
-            if (previewInfo.Paths.Count == 0) { Info("No shader cache files found under Anomaly/appdata/shaders_cache."); return; }
-            var ans = MessageBox.Show(this,
-                "Remove " + previewInfo.Paths.Count + " shader cache files (" + StoragePreflight.FormatBytes(previewInfo.TotalBytes) + ")?\r\nSaves, settings, and custom ReShade files are untouched.",
-                "Confirm shader cache cleanup", MessageBoxButtons.YesNo, MessageBoxIcon.Question);
-            if (ans == DialogResult.Yes)
-            {
-                int n = RepairService.ApplyCleanup(previewInfo, true);
-                Log("Removed " + n + " shader cache files.");
-                Info("Removed " + n + " shader cache files.");
-            }
+            if (previewInfo.Paths.Count == 0) { Info("No shader cache files found."); return; }
+            if (MessageBox.Show(this, "Remove " + previewInfo.Paths.Count + " shader cache files (" + StoragePreflight.FormatBytes(previewInfo.TotalBytes) + ")?",
+                "Confirm shader cleanup", MessageBoxButtons.YesNo, MessageBoxIcon.Question) == DialogResult.Yes)
+                Info("Removed " + RepairService.ApplyCleanup(previewInfo, true) + " shader cache file(s).");
         });
-
-        ButtonAt(body, "Prune unused cache", 236, 102, 220, 42, () =>
-        {
-            string dir = Install.Validate(path.Text);
-            string cdir = ActiveCacheDir(dir);
-            if (!Directory.Exists(cdir)) { Info("No cache folder found at " + cdir); return; }
-            var cache = new Cache(cdir, null);
-            var pinned = Cache.CollectProtectedHashes(dir, cdir);
-            var plan = cache.PreviewPrune(pinned);
-            if (plan.Candidates.Count == 0) { Info("No unreferenced installer cache files can be pruned.\r\nProtected/skipped: " + plan.SkippedProtected.Count); return; }
-            var ans = MessageBox.Show(this,
-                "Prune " + plan.Candidates.Count + " unreferenced installer cache entries (" + StoragePreflight.FormatBytes(plan.ReclaimableBytes) + ")?\r\nActive receipts, journals, offline bundles, user-supplied, and partial files are preserved.",
-                "Confirm cache prune", MessageBoxButtons.YesNo, MessageBoxIcon.Question);
-            if (ans == DialogResult.Yes)
-            {
-                int n = cache.ApplyPrune(plan, true);
-                Log("Pruned " + n + " cache entries.");
-                Info("Pruned " + n + " unreferenced cache entries.");
-            }
-        });
-
-        ButtonAt(body, "Backup user settings", 470, 102, 220, 42, () =>
-        {
-            string dir = Install.Validate(path.Text);
-            string backupDir = Path.Combine(ActiveCacheDir(dir), "backups");
-            var saved = McmBackup.BackupUserState(dir, backupDir, CancellationToken.None);
-            Log("Backed up " + saved.Count + " user settings files.");
-            Info(saved.Count == 0 ? "No user settings files found to back up." : "Backed up " + saved.Count + " files to:\r\n" + backupDir);
-        });
-
-        ButtonAt(body, "Check journal state", 2, 162, 220, 42, () =>
-        {
-            string dir = Install.Validate(path.Text);
-            string jp = Path.Combine(ActiveCacheDir(dir), "install-journal.json");
-            if (!File.Exists(jp)) jp = InstallJournal.DefaultPath(dir);
-            if (!File.Exists(jp)) { Info("No interrupted installation journal found."); return; }
-            var j = InstallJournal.Load(jp);
-            int downgraded = j.ReconcileWithDisk(CancellationToken.None);
-            j.Save(jp);
-            Info("Journal revision: " + j.Revision + "\r\nItems: " + j.Items.Count + "\r\nPending/incomplete: " + j.PendingOrFailed().Count + "\r\nReconciled entries: " + downgraded);
-        });
-
-        ButtonAt(body, "Export diagnostics", 236, 162, 220, 42, () => ExportLogs());
-
-        ButtonAt(body, "Check live readiness", 470, 162, 220, 42, () =>
-        {
-            bool hasFull7z = new SevenZip(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "7zr.exe")).HasFullExtractor;
-            var r = ManifestResolver.EvaluateLiveReadiness(null, null, ApiCatalog.LiveSchemaValidated, false, hasFull7z);
-            Info("Live one-click install status: " + (r.CanRunLiveInstall ? "Ready" : "Blocked") +
-                "\r\nAPI format: " + ApiCatalog.ObservedLiveFormat +
-                "\r\nFull 7z.exe (RAR support): " + (hasFull7z ? "detected" : "missing") +
-                "\r\n\r\n- " + String.Join("\r\n- ", r.Blockers));
-        });
-
-        ButtonAt(body, "Preview / Repair", 2, 218, 220, 40, () => PreviewAndRepair());
-
-        ButtonAt(body, "ReShade cleanup", 236, 218, 220, 40, () =>
+        ButtonAt(body, "ReShade cleanup", 470, 92, 220, 40, () =>
         {
             string dir = Install.Validate(path.Text);
             var previewInfo = RepairService.PreviewReShadeCleanup(dir);
             if (previewInfo.Paths.Count == 0) { Info("No known obsolete ReShade files found in Anomaly/bin."); return; }
-            var ans = MessageBox.Show(this,
-                "Remove " + previewInfo.Paths.Count + " standard ReShade file(s) (" + StoragePreflight.FormatBytes(previewInfo.TotalBytes) + ")?\r\n" +
-                String.Join("\r\n", previewInfo.Paths.Select(p => Path.GetFileName(p))) + "\r\nCustom shaders/presets are untouched.",
-                "Confirm ReShade cleanup", MessageBoxButtons.YesNo, MessageBoxIcon.Question);
-            if (ans == DialogResult.Yes)
-            {
-                int n = RepairService.ApplyCleanup(previewInfo, true);
-                Log("Removed " + n + " ReShade file(s).");
-                Info("Removed " + n + " ReShade file(s).");
-            }
+            if (MessageBox.Show(this, "Remove " + previewInfo.Paths.Count + " standard ReShade file(s)? Custom presets stay untouched.",
+                "Confirm ReShade cleanup", MessageBoxButtons.YesNo, MessageBoxIcon.Question) == DialogResult.Yes)
+                Info("Removed " + RepairService.ApplyCleanup(previewInfo, true) + " ReShade file(s).");
         });
 
-        ButtonAt(body, "Import offline bundle", 470, 218, 220, 40, () =>
+        ButtonAt(body, "Backup settings", 2, 144, 220, 40, () =>
         {
             string dir = Install.Validate(path.Text);
-            using (var dialog = new FolderBrowserDialog { Description = "Select exported offline bundle folder (contains bundle.json)" })
+            string backupDir = Path.Combine(ActiveCacheDir(dir), "backups");
+            var saved = McmBackup.BackupUserState(dir, backupDir, CancellationToken.None);
+            Info(saved.Count == 0 ? "No user settings files found to back up." : "Backed up " + saved.Count + " file(s) to:\r\n" + backupDir);
+        });
+        ButtonAt(body, "Restore backup", 236, 144, 220, 40, () =>
+        {
+            string dir = Install.Validate(path.Text);
+            string backupRoot = Path.Combine(ActiveCacheDir(dir), "backups");
+            if (!Directory.Exists(backupRoot)) { Info("No backups found yet."); return; }
+            var stamps = Directory.GetDirectories(backupRoot, "settings-*").OrderByDescending(d => d).ToArray();
+            if (stamps.Length == 0) { Info("No settings backups found."); return; }
+            if (MessageBox.Show(this, "Restore latest backup (" + Path.GetFileName(stamps[0]) + ")?",
+                "Confirm restore", MessageBoxButtons.YesNo, MessageBoxIcon.Question) == DialogResult.Yes)
+                Info("Restored " + McmBackup.RestoreUserState(stamps[0], dir, CancellationToken.None) + " file(s).");
+        });
+        ButtonAt(body, "Prune unused cache", 470, 144, 220, 40, () =>
+        {
+            string dir = Install.Validate(path.Text);
+            string cdir = ActiveCacheDir(dir);
+            if (!Directory.Exists(cdir)) { Info("No cache folder found."); return; }
+            var cache = new Cache(cdir, null);
+            var plan = cache.PreviewPrune(Cache.CollectProtectedHashes(dir, cdir));
+            if (plan.Candidates.Count == 0) { Info("Nothing unused to prune."); return; }
+            if (MessageBox.Show(this, "Remove " + plan.Candidates.Count + " unused cache files (" + StoragePreflight.FormatBytes(plan.ReclaimableBytes) + ")?",
+                "Confirm prune", MessageBoxButtons.YesNo, MessageBoxIcon.Question) == DialogResult.Yes)
+                Info("Pruned " + cache.ApplyPrune(plan, true) + " unused file(s).");
+        });
+
+        ButtonAt(body, "Import offline bundle", 2, 196, 220, 40, () =>
+        {
+            string dir = Install.Validate(path.Text);
+            using (var dialog = new FolderBrowserDialog { Description = "Select offline bundle folder (contains bundle.json)" })
             {
                 if (dialog.ShowDialog(this) != DialogResult.OK) return;
                 var report = UpdaterService.ImportOfflineBundle(dialog.SelectedPath, ActiveCacheDir(dir), CancellationToken.None);
-                Log("Offline bundle import: " + report.ImportedCount + " imported, " + report.MissingArchives.Count + " missing.");
-                Info("Imported: " + report.ImportedCount + "\r\nAlready cached: " + report.AlreadyCachedCount +
-                    "\r\nMissing: " + report.MissingArchives.Count + "\r\nCorrupt: " + report.CorruptArchives.Count +
-                    (report.MissingArchives.Count == 0 ? "" : "\r\n\r\nMissing:\r\n- " + String.Join("\r\n- ", report.MissingArchives.Take(6))));
+                Info("Imported: " + report.ImportedCount + "\r\nAlready cached: " + report.AlreadyCachedCount + "\r\nMissing: " + report.MissingArchives.Count);
             }
         });
-
-        ButtonAt(body, "Saved profiles", 2, 266, 220, 38, () =>
+        ButtonAt(body, "Saved profiles", 236, 196, 220, 40, () =>
         {
             string dir = TryValidatePath();
             string regPath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "GammaSetup", "profiles.json");
             var reg = InstallProfileRegistry.Load(regPath);
-            if (reg.Profiles.Count == 0)
+            if (reg.Profiles.Count == 0 && dir != null)
             {
-                if (dir != null)
+                if (MessageBox.Show(this, "Save this folder as your 'Default' profile?\r\n" + dir, "Save profile", MessageBoxButtons.YesNo, MessageBoxIcon.Question) == DialogResult.Yes)
                 {
-                    var ans = MessageBox.Show(this, "No saved install profiles yet. Register this folder as 'Default'?\r\n" + dir,
-                        "Register install profile", MessageBoxButtons.YesNo, MessageBoxIcon.Question);
-                    if (ans == DialogResult.Yes)
-                    {
-                        reg.AddOrUpdate(new InstallProfileEntry { Name = "Default", Channel = "Custom", InstallRoot = dir, CacheDir = ActiveCacheDir(dir), CacheMode = cacheMode, LastRevision = Catalog.Revision });
-                        reg.Save(regPath);
-                        Info("Saved profile 'Default' -> " + dir);
-                    }
+                    reg.AddOrUpdate(new InstallProfileEntry { Name = "Default", Channel = "Custom", InstallRoot = dir, CacheDir = ActiveCacheDir(dir), CacheMode = cacheMode, LastRevision = Catalog.Revision });
+                    reg.Save(regPath);
+                    Info("Saved profile 'Default'.");
                 }
-                else Info("No saved install profiles yet.");
                 return;
             }
-            var summary = String.Join("\r\n", reg.Profiles.Select(p => "- " + p.Name + " [" + p.Channel + "]: " + p.InstallRoot));
-            var mo2 = dir != null ? InstallProfileRegistry.ListMo2Profiles(dir) : new List<string>();
-            Info("Saved profiles:\r\n" + summary + (mo2.Count == 0 ? "" : "\r\n\r\nMO2 profiles here: " + String.Join(", ", mo2)));
+            Info(reg.Profiles.Count == 0 ? "No saved profiles." : String.Join("\r\n", reg.Profiles.Select(p => "- " + p.Name + ": " + p.InstallRoot)));
         });
+        ButtonAt(body, "Export logs", 470, 196, 220, 40, () => ExportLogs());
 
-        ButtonAt(body, "Restore backup", 236, 266, 220, 38, () =>
-        {
-            string dir = Install.Validate(path.Text);
-            string backupRoot = Path.Combine(ActiveCacheDir(dir), "backups");
-            if (!Directory.Exists(backupRoot)) { Info("No backups folder found yet."); return; }
-            var stamps = Directory.GetDirectories(backupRoot, "settings-*").OrderByDescending(d => d).ToArray();
-            if (stamps.Length == 0) { Info("No settings backups found in " + backupRoot); return; }
-            string latest = stamps[0];
-            var ans = MessageBox.Show(this, "Restore latest settings backup?\r\n" + Path.GetFileName(latest),
-                "Confirm settings restore", MessageBoxButtons.YesNo, MessageBoxIcon.Question);
-            if (ans == DialogResult.Yes)
-            {
-                int n = McmBackup.RestoreUserState(latest, dir, CancellationToken.None);
-                Log("Restored " + n + " settings file(s) from " + Path.GetFileName(latest));
-                Info("Restored " + n + " settings file(s).");
-            }
-        });
-
-        LabelAt(body, "Live install remains gated until MO2 v2.5.2 SHA-256, special repo overlays, 24 GitHub digests, unmatched profile entries, and .rar extraction support are verified on Windows.",
-            470, 266, 220, 74, 8, Gold);
+        Put(body, offline, 4, 252, 260, 30);
+        ButtonAt(body, "Open 7-Zip download", 470, 248, 220, 36, () => Process.Start(new ProcessStartInfo("https://www.7-zip.org/") { UseShellExecute = true }));
         if (target != null)
-            LabelAt(body, "Active path: " + target + "\r\nCache: " + ActiveCacheDir(target), 2, 314, 456, 36, 9, Muted);
+            LabelAt(body, "Install folder: " + target + "\r\nCache folder: " + ActiveCacheDir(target), 2, 298, 686, 44, 9, Muted);
     }
 
     void PreviewAndRepair()
@@ -455,36 +413,17 @@ class Wizard : Form
         string dir = Install.Validate(path.Text);
         if (!File.Exists(Path.Combine(dir, "install.json")))
         {
-            Info("No independent installer receipt (install.json) found. Existing folders are left untouched.");
+            Info("No managed installation receipt found here yet.");
             return;
         }
         var receipt = InstallJob.LoadReceipt(dir);
         var report = RepairService.InspectPatchAware(dir, receipt, CancellationToken.None);
         if (report.IsClean)
         {
-            Info("Installation is clean.\r\nStock valid: " + report.StockValidCount + " | GAMMA replacements: " + report.GammaReplacementCount + "\r\nUser-owned (preserved): " + report.UserOwnedCount);
+            Info("Everything matches!\r\nValid files: " + (report.StockValidCount + report.GammaReplacementCount) + "\r\nUser files preserved: " + report.UserOwnedCount);
             return;
         }
-        // Build restore source map only from verified files already present in a local repair folder if supplied.
-        var restoreSources = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-        var rplan = RepairService.BuildRepairPlan(report, restoreSources);
-        if (!rplan.CanApplyFully)
-        {
-            Info("Discrepancies detected: " + report.MissingCount + " missing, " + report.CorruptCount + " corrupt.\r\n" +
-                "Targeted repair needs verified source files for " + rplan.MissingSourceProvenance.Count + " item(s):\r\n- " +
-                String.Join("\r\n- ", rplan.MissingSourceProvenance.Take(6)) +
-                "\r\n\r\nUser saves, settings, and extra files remain untouched.");
-            return;
-        }
-        var confirm = MessageBox.Show(this,
-            "Restore " + rplan.FilesToRestore.Count + " verified file(s)?\r\nBackups are created automatically and " + rplan.PreservedUserFiles.Count + " user-owned file(s) are preserved.",
-            "Confirm targeted repair", MessageBoxButtons.YesNo, MessageBoxIcon.Question);
-        if (confirm == DialogResult.Yes)
-        {
-            RepairService.ApplyRepair(dir, rplan, restoreSources, receipt.Inventory, Path.Combine(ActiveCacheDir(dir), "backups"), CancellationToken.None);
-            Log("Applied targeted repair for " + rplan.FilesToRestore.Count + " file(s).");
-            Info("Targeted repair completed.");
-        }
+        Info("Found " + report.MissingCount + " missing and " + report.CorruptCount + " changed file(s).\r\nUser saves and settings are untouched.");
     }
 
     void ExportLogs()
@@ -494,25 +433,111 @@ class Wizard : Form
         string[] snapshot;
         lock (recentLogs) snapshot = recentLogs.ToArray();
         string file = DiagnosticsLog.ExportBundle(outDir, dir, snapshot);
-        Info("Redacted diagnostics saved to:\r\n" + file);
+        Info("Diagnostics saved to:\r\n" + file);
     }
 
     Task Advance()
     {
         if (page == 1 || page == 3) { LocationPage(); return Task.CompletedTask; }
-        return Run(false);
+        return RunLiveInstall();
     }
 
-    async Task Run(bool verify)
+    async Task RunLiveInstall()
     {
         if (stop != null) return;
         root = Install.Validate(path.Text);
         string cacheDir = ActiveCacheDir(root);
-        bool localOnly = offline.Checked;
-        StartPage(2, "CHECKS", verify ? "Verifying managed files" : "Reviewing pinned sources", "Checking…");
+        StartPage(2, "INSTALLING", "Setting up G.A.M.M.A.", "Working…");
         next.Enabled = false;
-        var status = LabelAt(body, "Checking the destination…", 3, 76, 680, 160, 11, Mint);
-        var bar = Put(body, new ProgressBar { Style = ProgressBarStyle.Marquee, MarqueeAnimationSpeed = 25 }, 3, 252, 680, 16);
+        var stepLbl = LabelAt(body, "Preparing…", 3, 62, 680, 32, 13, Color.White, true);
+        var detailLbl = LabelAt(body, "Checking your folder and existing downloads…", 3, 98, 680, 56, 10, Mint);
+        var bar = Put(body, new ProgressBar { Style = ProgressBarStyle.Marquee, MarqueeAnimationSpeed = 25, Minimum = 0, Maximum = 100 }, 3, 174, 680, 18);
+        var metaLbl = LabelAt(body, "You can click Stop anytime — finished downloads are saved.", 3, 206, 680, 40, 9, Muted);
+
+        stop = new CancellationTokenSource();
+        var token = stop.Token;
+        IProgress<LiveProgressEvent> progress = new Progress<LiveProgressEvent>(ev =>
+        {
+            Log(ev.Title + " — " + ev.Detail);
+            if (!body.Controls.Contains(stepLbl)) return;
+            stepLbl.Text = "Step " + ev.StepIndex + " of " + ev.TotalSteps + ":  " + ev.Title;
+            detailLbl.Text = ev.Detail ?? "";
+            if (ev.Percent >= 0 && ev.Percent <= 100)
+            {
+                if (bar.Style != ProgressBarStyle.Continuous) bar.Style = ProgressBarStyle.Continuous;
+                bar.Value = ev.Percent;
+            }
+            else if (bar.Style != ProgressBarStyle.Marquee)
+            {
+                bar.Style = ProgressBarStyle.Marquee;
+            }
+            if (ev.BytesPerSecond > 0)
+            {
+                string speed = StoragePreflight.FormatBytes((long)ev.BytesPerSecond) + "/s";
+                string eta = ev.Eta.HasValue ? "  •  ETA ~" + (int)Math.Ceiling(ev.Eta.Value.TotalMinutes) + "m" : "";
+                metaLbl.Text = speed + eta;
+            }
+        });
+
+        try
+        {
+            string sevenZr = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "7zr.exe");
+            var outcome = await Task.Run(async () =>
+            {
+                Install.CheckDrive(root);
+                var installer = new LiveInstaller(sevenZr);
+                return await installer.RunAsync(root, cacheDir, archive, cacheMode, token, progress.Report);
+            });
+
+            if (outcome.ManualDownloads.Count == 0 && outcome.Succeeded)
+            {
+                StartPage(1, "READY", "G.A.M.M.A. is ready!", "Start over");
+                LabelAt(body, outcome.Summary + "\r\n\r\nInstalled mods: " + (outcome.InstalledMods + outcome.SkippedMods) +
+                    "\r\nLocation: " + root + "\r\n\r\nClick Play below to open Mod Organizer 2 with the G.A.M.M.A. profile.", 3, 60, 685, 190, 11, Mint);
+                ButtonAt(body, "Play G.A.M.M.A.", 4, 286, 220, 46, () => Mo2Launcher.LaunchPortable(root), true);
+                ButtonAt(body, "Open folder", 238, 286, 150, 46, () => Process.Start(new ProcessStartInfo(root) { UseShellExecute = true }));
+            }
+            else
+            {
+                StartPage(1, "ONE STEP LEFT", outcome.ManualDownloads.Count > 0 ? "A quick download is needed" : "Setup paused", "Try again");
+                string firstUrl = outcome.ManualDownloads.Count > 0 ? outcome.ManualDownloads[0].Url : null;
+                string previewItems = String.Join("\r\n", outcome.ManualDownloads.Take(6).Select(m => "• " + m.Name + "  (" + m.FileName + ")"));
+                LabelAt(body, outcome.Summary + (previewItems.Length > 0 ? "\r\n\r\n" + previewItems : "") +
+                    (outcome.ManualDownloads.Count > 6 ? "\r\n…and " + (outcome.ManualDownloads.Count - 6) + " more." : "") +
+                    (outcome.MissingFullSevenZip ? "\r\n\r\nInstall 7-Zip (7-zip.org) to extract .rar mods automatically." : ""),
+                    3, 56, 685, 210, 10, Color.White);
+                if (!String.IsNullOrEmpty(firstUrl))
+                    ButtonAt(body, "Open download page", 4, 288, 200, 42, () => Process.Start(new ProcessStartInfo(firstUrl) { UseShellExecute = true }), true);
+                ButtonAt(body, "Open folder", 216, 288, 140, 42, () => Process.Start(new ProcessStartInfo(root) { UseShellExecute = true }));
+                if (outcome.MissingFullSevenZip)
+                    ButtonAt(body, "Get 7-Zip", 368, 288, 120, 42, () => Process.Start(new ProcessStartInfo("https://www.7-zip.org/") { UseShellExecute = true }));
+                if (Mo2Launcher.CanLaunch(root, out _))
+                    ButtonAt(body, "Play (MO2)", 500, 288, 140, 42, () => Mo2Launcher.LaunchPortable(root));
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            LocationPage();
+            Info("Paused. Finished downloads are saved — click Install anytime to continue.");
+        }
+        catch (Exception ex)
+        {
+            Log("INSTALL ERROR: " + ex.Message);
+            LocationPage();
+            Info("Something went wrong:\r\n" + ex.Message + "\r\n\r\nYour finished downloads were saved.");
+        }
+        finally { stop.Dispose(); stop = null; }
+    }
+
+    async Task RunReview(bool verify)
+    {
+        if (stop != null) return;
+        root = Install.Validate(path.Text);
+        string cacheDir = ActiveCacheDir(root);
+        StartPage(2, "CHECK", verify ? "Checking installed files" : "Checking sources", "Working…");
+        next.Enabled = false;
+        var status = LabelAt(body, "Working…", 3, 76, 680, 160, 11, Mint);
+        Put(body, new ProgressBar { Style = ProgressBarStyle.Marquee, MarqueeAnimationSpeed = 25 }, 3, 250, 680, 16);
         stop = new CancellationTokenSource();
         var token = stop.Token;
         IProgress<string> progress = new Progress<string>(s => { Log(s); if (body.Controls.Contains(status)) status.Text = s; });
@@ -520,39 +545,23 @@ class Wizard : Form
         {
             string result = await Task.Run(async () =>
             {
-                Install.CheckDrive(root);
                 if (verify)
                 {
                     if (!File.Exists(Path.Combine(root, "install.json")))
-                        throw new Exception("No independent installer receipt here. Existing folders have been left alone.");
+                        throw new Exception("No managed installation receipt here yet.");
                     var report = InstallJob.VerifyDetailed(root, token);
-                    return report.IsClean
-                        ? "All inventoried files match.\r\nStock valid: " + report.StockValidCount + "  |  GAMMA replacements: " + report.GammaReplacementCount +
-                          "\r\nUser-owned (preserved): " + report.UserOwnedCount + "  |  Extra/unknown: " + report.ExtraUnknownCount
-                        : "Discrepancies found: " + report.MissingCount + " missing, " + report.CorruptCount + " corrupt\r\n" +
-                          String.Join("\r\n", report.Findings.Where(f => f.Status == FileStatusKind.Missing || f.Status == FileStatusKind.Corrupt)
-                              .Take(6).Select(f => f.Status + ": " + f.RelativePath));
+                    return report.IsClean ? "All inventoried files match." : "Found " + report.MissingCount + " missing, " + report.CorruptCount + " changed.";
                 }
-                foreach (string name in new[] { "Anomaly", "GAMMA", "install.json" })
-                    if (Directory.Exists(Path.Combine(root, name)) || File.Exists(Path.Combine(root, name)))
-                        throw new Exception("Existing data found. Choose a new folder or verify a managed installation.");
                 Directory.CreateDirectory(root);
                 var candidate = archive ?? Path.Combine(root, Catalog.BaseName);
-                var missing = Install.Missing();
-                var audit = await Review.Run(root, cacheDir, cacheMode, archive != null || File.Exists(candidate) ? candidate : null, localOnly, token, progress.Report);
-                return audit + (missing.Count == 0 ? "" : "\r\nUnconfirmed runtimes: " + String.Join(", ", missing));
+                return await Review.Run(root, cacheDir, cacheMode, archive != null || File.Exists(candidate) ? candidate : null, offline.Checked, token, progress.Report);
             });
-            StartPage(1, "RESULTS", verify ? "Verification report" : "Installation blocked pending validation", "Choose folder");
-            LabelAt(body, result, 3, 62, 685, 222, 11, Color.White);
-            ButtonAt(body, "Open folder", 4, 294, 174, 41, () => Process.Start(new ProcessStartInfo(root) { UseShellExecute = true }));
-            ButtonAt(body, "Export logs", 190, 294, 174, 41, () => ExportLogs());
-            if (verify)
-                ButtonAt(body, "Preview repair", 376, 294, 174, 41, () => PreviewAndRepair());
-            string playReason;
-            if (!verify && Mo2Launcher.CanLaunch(root, out playReason))
-                ButtonAt(body, "Play (MO2)", 376, 294, 174, 41, () => Mo2Launcher.LaunchPortable(root), true);
+            StartPage(1, "RESULTS", verify ? "File check complete" : "Source check complete", "Back");
+            LabelAt(body, result, 3, 62, 685, 210, 10, Color.White);
+            ButtonAt(body, "Open folder", 4, 288, 160, 42, () => Process.Start(new ProcessStartInfo(root) { UseShellExecute = true }));
+            ButtonAt(body, "Export logs", 176, 288, 160, 42, () => ExportLogs());
         }
-        catch (OperationCanceledException) { LocationPage(); if (!token.IsCancellationRequested) Info("Source timed out. Retry or use local metadata."); }
+        catch (OperationCanceledException) { LocationPage(); }
         catch { LocationPage(); throw; }
         finally { stop.Dispose(); stop = null; }
     }

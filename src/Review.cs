@@ -40,6 +40,22 @@ static class Review
                     await cache.Get(entry.Value, File.Exists(manual) ? manual : null, Catalog.Raw + entry.Key, 2000000, token);
                 }
                 var records = Catalog.Parse(File.ReadAllText(Path.Combine(cacheDirectory, Catalog.Hashes[Catalog.Maker])));
+                string digestSource = "pinned GitHub maker list";
+                if (!offline && client != null)
+                {
+                    try
+                    {
+                        report("Checking live GAMMA API mod digests…");
+                        var liveTsv = await client.GetStringAsync(ApiCatalog.Endpoint).ConfigureAwait(false);
+                        var liveRecords = Catalog.Parse(liveTsv);
+                        if (liveRecords.Count(m => m.Md5 != null) > records.Count(m => m.Md5 != null))
+                        {
+                            records = liveRecords;
+                            digestSource = "live GAMMA API TSV";
+                        }
+                    }
+                    catch { }
+                }
                 var names = Catalog.Profile(File.ReadAllText(Path.Combine(cacheDirectory, Catalog.Hashes[Catalog.Order])));
                 var profileMatch = Catalog.MatchProfile(records, names);
                 var deduped = Catalog.GroupByDownload(records);
@@ -88,7 +104,7 @@ static class Review
                 File.Move(target + ".part", target);
                 return records.Count + " mods (" + deduped.Count + " unique downloads)   /   " + names.Length + " profile entries   /   " +
                     profileMatch.UnmatchedMakerFolders.Count + " unmatched names (" + profileMatch.CaseOnlyMismatches.Count + " case-only)\r\n" +
-                    missing + " records lack a digest. " + readiness.Blockers.Count + " live install blockers remain.\r\n" +
+                    missing + " records lack a digest (source: " + digestSource + "). " + readiness.Blockers.Count + " live install blockers remain.\r\n" +
                     "Full 7z.exe (RAR support): " + (hasFull7z ? "detected" : "missing") + "   •   Storage (" + cacheMode + "): " + (storage.Passed ? "OK" : String.Join("; ", storage.Errors.Take(1))) + "\r\n" +
                     (local == null ? "Anomaly archive not selected." : "Anomaly SHA-256 verified.") +
                     "\r\nReport saved in cache. No game files installed.";

@@ -11,16 +11,17 @@ static class Smoke
         using (var window = new Wizard())
         {
             window.Show();
-            if (!window.Controls.OfType<Button>().Any(b => b.Text.StartsWith("Check sources")))
-                throw new Exception("Missing review action.");
+            if (!window.Controls.OfType<Button>().Any(b => b.Text.StartsWith("Install G.A.M.M.A.")))
+                throw new Exception("Missing primary Install button.");
             var body = window.Controls.OfType<Panel>().First();
-            if (!body.Controls.OfType<Button>().Any(b => b.Text.StartsWith("Maintenance")))
-                throw new Exception("Missing maintenance button.");
-            var play = body.Controls.OfType<Button>().FirstOrDefault(b => b.Text.StartsWith("Play"));
-            if (play == null || play.Enabled)
-                throw new Exception("Play button must be disabled without a verified installation.");
+            var adv = body.Controls.OfType<Button>().FirstOrDefault(b => b.Text.StartsWith("Advanced"));
+            if (adv == null)
+                throw new Exception("Missing Advanced toggle button.");
+            adv.PerformClick();
+            if (!body.Controls.OfType<Panel>().SelectMany(p => p.Controls.OfType<Button>()).Any(b => b.Text.StartsWith("Maintenance")))
+                throw new Exception("Advanced panel did not open Maintenance button.");
             window.Close();
         }
-        Console.WriteLine("PASS Windows source review window");
+        Console.WriteLine("PASS Windows plug-and-play setup window");
     }
 }
