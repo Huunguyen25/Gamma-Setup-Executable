@@ -34,6 +34,28 @@ static class ModDbRecoveryTests
         svc.RunAsync(Page,"a.zip",None).GetAwaiter().GetResult();
         Check(all==1 && used.SequenceEqual(new[]{First,Second}),"mirror failure refreshes advertised mirrors and succeeds");
 
+        int healthRequests=0;
+        var ranked=new MirrorPreferences((url,ct)=>{
+            healthRequests++;
+            if(url==MirrorPreferences.AvailabilityUrl) return Task.FromResult("primary\t1\t80 %\nsecondary\t2\t5 %");
+            throw new Exception("unexpected availability fallback");
+        });
+        var offered=new List<string>{First,Second};
+        Check(ranked.RankAsync(offered,None).GetAwaiter().GetResult().SequenceEqual(new[]{Second,First}),
+            "public load data ranks only advertised mirror URLs");
+        Check(ranked.RankAsync(offered,None).GetAwaiter().GetResult().Count==2 && healthRequests==1,
+            "mirror information fetched once per installation");
+        var fallback=new MirrorPreferences((url,ct)=>Task.FromResult(url==MirrorPreferences.AvailabilityUrl?"invalid response":"2\n999\n1"));
+        Check(fallback.RankAsync(offered,None).GetAwaiter().GetResult().SequenceEqual(new[]{Second,First}),
+            "unknown availability format falls back to public mirror list; no new URL invented");
+        var unavailable=new MirrorPreferences((url,ct)=>{throw new HttpRequestException("offline");});
+        Check(unavailable.RankAsync(offered,None).GetAwaiter().GetResult().SequenceEqual(offered),
+            "both advisory sources unavailable preserves provider order");
+        used.Clear();
+        svc=new ModDbDownloadService((url,ct)=>Task.FromResult(html+Link(Second)),
+            (url,ct)=>{used.Add(url);return Task.FromResult(0);},NoWait,(attempt,ct)=>NoWait(ct),ranked);
+        svc.RunAsync(Page,"a.zip",None).GetAwaiter().GetResult();
+        Check(used.SequenceEqual(new[]{Second}),"actual download service chooses preferred advertised mirror");
         int requests=0;
         var restricted=new ModDbDownloadService((url,ct)=>{
             requests++; throw new SourceHttpException(403,"page",DownloadFailureKind.Challenge);
@@ -78,6 +100,22 @@ static class ModDbRecoveryTests
         Check(LiveSupport.FindImportedArchive(imports,"archive.7z",Page,digest,None)==imported,"browser duplicate name accepted with matching checksum");
         Check(LiveSupport.FindImportedArchive(imports,"archive.7z",Page,mdl,None)==null &&
             LiveSupport.FindImportedArchive(imports,"archive.7z",Page,null,None)==null,"bulk import rejects wrong or absent checksum");
+        string existing=Directory.CreateDirectory(Path.Combine(root,"previous-gamma","GAMMA","downloads")).FullName;
+        string renamed=Path.Combine(existing,"renamed-mod.7z");
+        File.WriteAllBytes(renamed,new byte[]{0x37,0x7a,0xbc,0xaf,0x27,0x1c,0,0,2});
+        string renamedDigest=Guard.Md5Digest(renamed,None);
+        File.WriteAllText(Path.Combine(existing,"not-an-archive.zip"),"html");
+        var index=new ArchiveImportIndex(ArchiveImportIndex.Folders(root,Path.Combine(root,"missing-cache"),Path.Combine(root,"previous-gamma")),None);
+        Check(index.Find("original-name.7z",renamedDigest,None)==renamed && File.Exists(renamed),
+            "existing official GAMMA download folder reused by checksum despite arbitrary rename");
+        Check(index.Find("original-name.7z",null,None)==null && index.Find("original-name.7z",mdl,None)==null,
+            "checksum index never accepts absent or wrong digest");
+        using(var stop=new CancellationTokenSource())
+        {
+            stop.Cancel();
+            try {index.Find("original-name.7z",renamedDigest,stop.Token);throw new Exception("import ignored cancellation");}
+            catch(OperationCanceledException) {Console.WriteLine("PASS archive index respects Stop");}
+        }
         var entries=SevenZip.Inspect(new[]{"Path = folder","Attributes = A","Folder = +","Encrypted = -","Size = 0","",
             "Path = dir2","Attributes = DA","Encrypted = -","Size = 0","",
             "Path = empty.txt","Attributes = A","Encrypted = -","Size = 0","",

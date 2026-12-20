@@ -376,6 +376,7 @@ sealed class LiveInstaller
         var extractor = new SevenZip(sevenZrPath);
         var outcome = new LiveInstallOutcome { InstallRoot = installRoot };
         var provider = new ModDbCircuit(Path.Combine(cacheDir,"moddb-cooldown.txt"));
+        var mirrorPreferences = new MirrorPreferences((url,ct)=>FetchStringAsync(url,ct,true));
 
         // Step 1: Anomaly 1.5.3
         progress(new LiveProgressEvent { StepIndex = 1, Title = "Checking Anomaly 1.5.3", Detail = "Looking for a local copy or downloading from ModDB…", Percent = -1 });
@@ -400,7 +401,7 @@ sealed class LiveInstaller
                         anomalyArchive=Path.Combine(dlDir,Catalog.BaseName);
                         var service=new ModDbDownloadService((url,ct)=>FetchStringAsync(url,ct,true),
                             (url,ct)=>DownloadToFileAsync(url,anomalyArchive,"Downloading Anomaly 1.5.3",1,-1,ct,progress,null,true,Catalog.BaseHash),
-                            provider.PaceAsync);
+                            provider.PaceAsync,preferences:mirrorPreferences);
                         await service.RunAsync(Catalog.BaseModDbUrl,Catalog.BaseName,token).ConfigureAwait(false);
                         haveValidAnomaly=true;
                     }
@@ -557,6 +558,9 @@ sealed class LiveInstaller
         int totalMods=realMods.Count;
         // A filename alone cannot identify an archive across unrelated source URLs.
         var archiveNames = LiveSupport.SafeArchiveNames(realMods,ArchiveName);
+        // Snapshot only known archive folders. Browser Downloads retains its cheap name-based lookup.
+        var localImports = new Lazy<ArchiveImportIndex>(()=>new ArchiveImportIndex(
+            ArchiveImportIndex.Folders(installRoot,cacheDir,importFolder),token));
         var conflicts = realMods.Where(m=>archiveNames[m.Number]!=ArchiveName(m)).ToList();
         if (conflicts.Count>0)
             progress(new LiveProgressEvent { StepIndex=4,Title="Archive mapping audit",Detail=conflicts.Count+" entries have conflicting archive identities; using isolated cache names.",Percent=-1 });
@@ -625,7 +629,8 @@ sealed class LiveInstaller
                         if (!cached && !String.IsNullOrEmpty(mod.Md5))
                         {
                             string manual=LiveSupport.FindImportedArchive(importFolder,ArchiveName(mod),mod.Source,mod.Md5,token)
-                                ?? LiveSupport.FindImportedArchive(browserDownloads,ArchiveName(mod),mod.Source,mod.Md5,token);
+                                ?? LiveSupport.FindImportedArchive(browserDownloads,ArchiveName(mod),mod.Source,mod.Md5,token)
+                                ?? localImports.Value.Find(ArchiveName(mod),mod.Md5,token);
                             if(manual!=null) { localArchive=manual; cached=true; }
                         }
                         if (!cached)
@@ -645,7 +650,7 @@ sealed class LiveInstaller
                                     var service=new ModDbDownloadService(
                                         (url,ct)=>FetchStringAsync(url,ct,true),
                                         (url,ct)=>DownloadToFileAsync(url,localArchive,mod.Name,4,-1,ct,null,mod.Md5,true),
-                                        provider.PaceAsync);
+                                        provider.PaceAsync,preferences:mirrorPreferences);
                                     await service.RunAsync(mod.Source,ArchiveName(mod),token).ConfigureAwait(false);
                                     provider.Success();
                                 }

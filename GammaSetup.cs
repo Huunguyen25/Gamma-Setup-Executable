@@ -602,14 +602,14 @@ class Wizard : SetupView
                         }
                     },true);
                     ButtonAt(body,"Import folder…",374,236,180,40,()=>{
-                        using(var dialog=new FolderBrowserDialog {Description="Choose a folder containing downloaded mod archives. Matching published checksums are required."})
+                        using(var dialog=new FolderBrowserDialog {Description="Choose an existing STALKER, GAMMA, or downloads folder. Renamed archives are matched by published checksums."})
                         {
                             if(dialog.ShowDialog(this)!=DialogResult.OK) return;
                             try
                             {
                                 Guard.Plain(dialog.SelectedPath);
                                 Guard.AtomicWriteAllText(Path.Combine(cacheDir,"import-folder.txt"),dialog.SelectedPath);
-                                reason.Text="Import folder selected. Resume to match and verify archives without copying them.";
+                                reason.Text="Import folder selected. Resume to find matching archives (including renamed ones) without copying them.";
                             }
                             catch(Exception ex) when(ex is IOException || ex is UnauthorizedAccessException || ex is InvalidDataException)
                             { Info("Could not save import folder: "+ex.Message); }

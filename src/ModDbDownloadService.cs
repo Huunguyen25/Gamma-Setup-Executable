@@ -52,11 +52,12 @@ sealed class ModDbDownloadService
     readonly Func<string,CancellationToken,Task> download;
     readonly Func<CancellationToken,Task> pace;
     readonly Func<int,CancellationToken,Task> delay;
+    readonly MirrorPreferences preferences;
     public ModDbDownloadService(Func<string,CancellationToken,Task<string>> fetch,
         Func<string,CancellationToken,Task> download, Func<CancellationToken,Task> pace,
-        Func<int,CancellationToken,Task> delay=null)
+        Func<int,CancellationToken,Task> delay=null,MirrorPreferences preferences=null)
     {
-        this.fetch=fetch; this.download=download; this.pace=pace;
+        this.fetch=fetch; this.download=download; this.pace=pace; this.preferences=preferences;
         this.delay=delay??((attempt,token)=>Task.Delay(2000*(1<<attempt)+new Random().Next(250),token));
     }
 
@@ -92,6 +93,7 @@ sealed class ModDbDownloadService
                 catch(SourceHttpException ex) when(!ex.RetryAfter.HasValue && (ex.Kind==DownloadFailureKind.Missing || ex.Kind==DownloadFailureKind.Transient))
                 { /* The freshly resolved default can still be used. */ }
             }
+            if(preferences!=null) mirrors=await preferences.RankAsync(mirrors,token).ConfigureAwait(false);
             var link=mirrors.FirstOrDefault(m=>!attempted.Contains(MirrorKey(m)))??resolution.DirectDownloadUrl;
             attempted.Add(MirrorKey(link));
             try
