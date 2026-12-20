@@ -8,15 +8,21 @@ using System.Web.Script.Serialization;
 
 sealed class Artifact
 {
-    public string Source, Hash;
-    public long ExpandedLimit;
+    public string Source { get; set; }
+    public string Hash { get; set; }
+    public long ExpandedLimit { get; set; }
     [ScriptIgnore] public string LocalPath {get;set;}
 }
 
 sealed class Plan
 {
-    public string Revision, MakerHash, ProfileHash, DefaultHash;
-    public Artifact Anomaly, Organizer, Gamma;
+    public string Revision { get; set; }
+    public string MakerHash { get; set; }
+    public string ProfileHash { get; set; }
+    public string DefaultHash { get; set; }
+    public Artifact Anomaly { get; set; }
+    public Artifact Organizer { get; set; }
+    public Artifact Gamma { get; set; }
     public Dictionary<string,Artifact> Mods=new Dictionary<string,Artifact>();
 }
 

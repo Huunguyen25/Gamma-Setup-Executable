@@ -40,9 +40,13 @@ class Offline
         return new Artifact {Source=name,LocalPath=output,Hash=Guard.Digest(output,none),ExpandedLimit=100000};
     }
     static string Hash(string data) {return Guard.Hash(new MemoryStream(Encoding.UTF8.GetBytes(data)),none);}
+    [STAThread]
     static void Main(string[] args)
     {
         tool=Path.GetFullPath(args[0]);
+#if WINDOWS_SMOKE
+        Smoke.CheckWindow();
+#endif
         root=Directory.CreateDirectory(Path.Combine(Path.GetTempPath(),"gs "+Guid.NewGuid())).FullName;
         try { Test(); } finally { Directory.Delete(root,true); }
     }

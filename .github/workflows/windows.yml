@@ -3,20 +3,29 @@ on: [push, pull_request, workflow_dispatch]
 permissions:
   contents: read
 jobs:
-  build:
+  offline:
     runs-on: windows-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
-      - name: Compile wizard and test mirror switching
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: '10.0.100'
+      - name: Build x64 and test offline
         shell: pwsh
         run: |
+          if ((Get-FileHash 7zr.exe).Hash -ne '256FECA8E274E5DA655E2A284FABAFD9F554365EB164862089DACD4E8276D282') { throw 'Unexpected extractor' }
           ./Build.ps1
           ./Build.ps1 -TestBuild
-          ./Smoke.exe --mirrors
-          if ($LASTEXITCODE) { throw "Mirror regression failed" }
+          ./Offline.exe "$PWD\7zr.exe"
+          if ($LASTEXITCODE) { throw "Offline tests failed" }
       - uses: actions/upload-artifact@v4
         with:
-          name: GammaSetup
-          path: GammaSetup.exe
+          name: GammaSetup-source-review
+          path: |
+            GammaSetup.exe
+            README.md
+            docs/*.md
           if-no-files-found: error
