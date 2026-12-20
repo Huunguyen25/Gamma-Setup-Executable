@@ -27,6 +27,7 @@ sealed class ManualDownloadItem
     public string FileName;
     public string Url;
     public string Reason;
+    public string ExpectedMd5;
     public bool Deferred;
 }
 
@@ -467,6 +468,16 @@ sealed class LiveInstaller
         }
         string modlistTxt=metadata[Catalog.Order], defaultUserLtx=metadata[Catalog.Defaults];
         var mods=LiveSupport.Resolve(metadata[Catalog.Maker],apiTsv);
+        string importFolder=null;
+        string importPreference=Path.Combine(cacheDir,"import-folder.txt");
+        if(File.Exists(importPreference))
+        {
+            try { Guard.Plain(importPreference); importFolder=File.ReadAllText(importPreference).Trim(); }
+            catch(Exception ex) when(ex is IOException || ex is UnauthorizedAccessException || ex is InvalidDataException) { }
+        }
+        string browserDownloads=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),"Downloads");
+        progress(new LiveProgressEvent {StepIndex=3,Title="Archive identity check",
+            Detail=mods.Count(m=>!String.IsNullOrEmpty(m.Md5))+" entries have published compatibility checksums.",Percent=-1});
         var coreRepos = new[] { SpecialRepos.StalkerGamma, SpecialRepos.GammaSetup, SpecialRepos.GammaLargeFilesV2, SpecialRepos.TeivazGunslinger };
         string coreStamp = String.Join("|",coreRepos.Select(r=>r.CommitSha)) + "|" + Catalog.Hashes[Catalog.Maker];
         string checkpoint = Path.Combine(cacheDir,"live-core-checkpoint.json");
@@ -556,7 +567,7 @@ sealed class LiveInstaller
                 {
                     reason = DiagnosticsLog.Redact(reason).Replace('\r',' ').Replace('\n',' ');
                     result = (deferred ? "Deferred: " : "Pending: ") + reason;
-                    manualQueue[mod.Number]=new ManualDownloadItem { Name=mod.Name, FileName=fileName, Url=mod.Page??mod.Source, Reason=reason, Deferred=deferred };
+                    manualQueue[mod.Number]=new ManualDownloadItem { Name=mod.Name, FileName=fileName, Url=mod.Page??mod.Source, Reason=reason, ExpectedMd5=mod.Md5, Deferred=deferred };
                     journal.Set(journalKey,deferred?"Deferred":"ManualRequired");
                     if(retryable && !secondPass) retryMods[mod.Number]=mod;
                 };
@@ -596,8 +607,19 @@ sealed class LiveInstaller
                         }
                         if (!cached && !String.IsNullOrEmpty(mod.Md5))
                         {
-                            string manual=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),"Downloads",ArchiveName(mod));
-                            if(LiveSupport.MatchesArchive(manual,mod.Md5,token)) { localArchive=manual; cached=true; }
+                            // An older run may have used a synthetic filename before metadata
+                            // was enriched. Reuse it only when its published digest matches.
+                            foreach(var extension in new[]{".zip",".7z",".rar"})
+                            {
+                                string old=Path.Combine(dlDir,"mod-"+mod.Number+extension);
+                                if(LiveSupport.MatchesArchive(old,mod.Md5,token)) { localArchive=old; cached=true; break; }
+                            }
+                        }
+                        if (!cached && !String.IsNullOrEmpty(mod.Md5))
+                        {
+                            string manual=LiveSupport.FindImportedArchive(importFolder,ArchiveName(mod),mod.Source,mod.Md5,token)
+                                ?? LiveSupport.FindImportedArchive(browserDownloads,ArchiveName(mod),mod.Source,mod.Md5,token);
+                            if(manual!=null) { localArchive=manual; cached=true; }
                         }
                         if (!cached)
                         {
@@ -607,7 +629,7 @@ sealed class LiveInstaller
                             {
                                 if (isModDb && provider.Paused)
                                 {
-                                    fail("ModDB paused for this attempt: " + provider.Reason + ". Retry later; existing archives can still be used.",true,false);
+                                    fail("ModDB temporarily paused: " + provider.Reason + ". Retry later; existing archives can still be used.",true,false);
                                     return;
                                 }
                                 journal.Set(journalKey,"Downloading");
@@ -630,7 +652,9 @@ sealed class LiveInstaller
                                     provider.Block(status);
                                 else if(isModDb && status!=null && status.Kind==DownloadFailureKind.Forbidden)
                                     provider.Failure(reason,false);
-                                fail(reason,false,ModDbDownloadService.IsTransient(ex));
+                                bool restricted=isModDb && status!=null &&
+                                    (status.Kind==DownloadFailureKind.RateLimited || status.Kind==DownloadFailureKind.Challenge || status.RetryAfter.HasValue);
+                                fail(reason,restricted,(!isModDb || !provider.Paused) && ModDbDownloadService.IsTransient(ex));
                                 return;
                             }
                             finally { if(isModDb) modDbGate.Release(); }
@@ -693,10 +717,10 @@ sealed class LiveInstaller
                     progress(new LiveProgressEvent
                     {
                         StepIndex = 4,
-                        Title = secondPass ? "Retrying failed downloads" : "Processed " + cur + " / " + totalMods + " mods",
+                        Title = secondPass ? "Retrying failed downloads" : "Checked " + cur + " / " + totalMods + " mods",
                         Detail = result + " — " + mod.Name + " | Installed " + Volatile.Read(ref installedCount) +
                             ", already present " + Volatile.Read(ref skippedCount) + ", pending " + manualQueue.Count,
-                        Percent = Math.Min(100, (cur * 100) / Math.Max(1, totalMods))
+                        Percent = Math.Min(100, ((Volatile.Read(ref installedCount)+Volatile.Read(ref skippedCount)) * 100) / Math.Max(1, totalMods))
                     });
                     gate.Release();
                 }
@@ -726,10 +750,10 @@ sealed class LiveInstaller
         {
             var pending=Path.Combine(cacheDir,"pending-downloads.txt");
             Guard.AtomicWriteAllText(pending,String.Join(Environment.NewLine,outcome.ManualDownloads.Select(m=>
-                m.Name+" | "+m.FileName+" | "+m.Reason+" | "+m.Url)));
+                m.Name+" | "+m.FileName+" | "+(String.IsNullOrEmpty(m.ExpectedMd5)?"No published MD5":"MD5 "+m.ExpectedMd5)+" | "+m.Reason+" | "+m.Url)));
             outcome.Summary=installedCount+" installed, "+skippedCount+" already present, "+manualQueue.Values.Count(m=>!m.Deferred)+" failed, "+manualQueue.Values.Count(m=>m.Deferred)+" deferred."+
                 (provider.Paused ? " ModDB paused: "+provider.Reason : "")+
-                " Retry later or provide verified archives.";
+                " Resume to use local archives or retry after the cooldown.";
             progress(new LiveProgressEvent { StepIndex=4,Title="Setup paused",Detail=outcome.Summary,Percent=-1 });
             return outcome;
         }

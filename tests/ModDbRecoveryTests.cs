@@ -54,6 +54,36 @@ static class ModDbRecoveryTests
             circuit.Block(ex);
             Check(ex.RetryAfter==TimeSpan.FromMinutes(5) && new ModDbCircuit(cooldown).Paused,"429 cooldown survives resume");
         }
+        string challengeCooldown=Path.Combine(root,"challenge-cooldown.txt");
+        new ModDbCircuit(challengeCooldown).Block(new SourceHttpException(403,"page",DownloadFailureKind.Challenge));
+        Check(new ModDbCircuit(challengeCooldown).Paused,"Cloudflare challenge cooldown survives resume");
+        File.WriteAllText(challengeCooldown,DateTime.UtcNow.AddMinutes(-1).ToString("o"));
+        Check(!new ModDbCircuit(challengeCooldown).Paused,"expired challenge permits ordinary retry");
+        string oldMark="https://github.com/andtheherois/Mark-Switch-10-GAMMA-ver./archive/refs/heads/main.zip";
+        string record=oldMark+"\tMark-Switch-10-GAMMA-version-main/Mark Switch (Update 10) GAMMA Version\t- Dev\tMark Switch";
+        var mark=LiveSupport.Resolve(record,null).Single();
+        Check(mark.Source.Contains("Mark-Switch-10-GAMMA-version/archive/") && mark.Number==1 &&
+            mark.Selections.Single().StartsWith("Mark-Switch-10-GAMMA-version-main/"),"renamed Mark Switch retains pinned selection");
+        string maker=Page+"\t0\t- Dev\tTest";
+        string mdl="0123456789abcdef0123456789abcdef";
+        string api="New category\n"+maker+"\thttps://www.moddb.com/addons/test\tarchive.7z "+mdl;
+        var enriched=LiveSupport.Resolve(maker,api).Single();
+        Check(enriched.Number==1 && enriched.Archive=="archive.7z" && enriched.Md5==mdl,"catalog metadata matches despite shifted row");
+        Check(LiveSupport.Resolve(maker,api+"\n"+maker+"\thttps://www.moddb.com/addons/test\tother.7z "+mdl).Single().Md5==null,
+            "ambiguous archive identity is not imported");
+        string imports=Directory.CreateDirectory(Path.Combine(root,"imports")).FullName;
+        string imported=Path.Combine(imports,"archive (1).7z");
+        File.WriteAllBytes(imported,new byte[]{0x37,0x7a,0xbc,0xaf,0x27,0x1c,0,0,1});
+        string digest=Guard.Md5Digest(imported,None);
+        Check(LiveSupport.FindImportedArchive(imports,"archive.7z",Page,digest,None)==imported,"browser duplicate name accepted with matching checksum");
+        Check(LiveSupport.FindImportedArchive(imports,"archive.7z",Page,mdl,None)==null &&
+            LiveSupport.FindImportedArchive(imports,"archive.7z",Page,null,None)==null,"bulk import rejects wrong or absent checksum");
+        var entries=SevenZip.Inspect(new[]{"Path = folder","Attributes = A","Folder = +","Encrypted = -","Size = 0","",
+            "Path = dir2","Attributes = DA","Encrypted = -","Size = 0","",
+            "Path = empty.txt","Attributes = A","Encrypted = -","Size = 0","",
+            "Path = obsolete.txt","Attributes = A","Anti = +","Encrypted = -","Size = 0"},100);
+        Check(entries["folder"]==-1 && entries["dir2"]==-1 && entries["empty.txt"]==0 && entries["obsolete.txt"]==-2,
+            "directory markers and anti-items distinguished from zero-byte files");
         int calls=0;
         svc=new ModDbDownloadService((url,ct)=>Task.FromResult(html),(url,ct)=>{
             calls++; throw new SourceHttpException(503,"mirror",DownloadFailureKind.Transient,TimeSpan.FromMinutes(1));

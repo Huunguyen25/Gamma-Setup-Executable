@@ -150,7 +150,7 @@ sealed class SevenZip
             string path = Guard.Relative(rawPath);
             long size = 0;
             Guard.Require(!entries.ContainsKey(path) && entries.Count < maxEntries &&
-                !Regex.IsMatch(attr, @"^[^ ]*L| [^d-]") && enc == "-" &&
+                !Regex.IsMatch(attr.Trim(), @"^[^ ]*L|^[lbcps][rwxstST-]{9}$| [^d-]") && enc == "-" &&
                 long.TryParse(sizeStr, out size) && size >= 0 && size <= budget,
                 "Unsafe, oversized or duplicate archive entry: " + path);
             string packedStr;
@@ -160,7 +160,20 @@ sealed class SevenZip
                 Guard.Require(size / packed <= maxRatio, "Suspicious compression ratio in archive entry: " + path);
             }
             budget -= size;
-            entries.Add(path, attr.StartsWith("D") ? -1 : size);
+            // Directory metadata differs between 7z/RAR writers (DOS flags, Unix mode,
+            // or an explicit Folder flag). A zero-byte regular file is still a file.
+            string folderFlag, antiFlag;
+            row.TryGetValue("Folder", out folderFlag);
+            row.TryGetValue("Anti", out antiFlag);
+            string[] attributes = attr.Trim().Split(new[] { ' ' }, StringSplitOptions.RemoveEmptyEntries);
+            bool dir = folderFlag == "+" || (attributes.Length > 0 &&
+                (attributes[0].Contains("D") || Regex.IsMatch(attributes[0], @"^d[rwxstST-]{9}$"))) ||
+                attributes.Skip(1).Any(a => Regex.IsMatch(a, @"^d[rwxstST-]{9}$"));
+            Guard.Require(!dir || size == 0, "Invalid directory size: " + path);
+            Guard.Require(antiFlag != "+" || size == 0, "Invalid archive deletion marker: " + path);
+            // Anti entries are 7z deletion markers, not files. Extraction is into an empty
+            // private directory; still validate their names and reject collisions.
+            entries.Add(path, antiFlag == "+" ? -2 : dir ? -1 : size);
             row.Clear();
         }
         Guard.Require(entries.Count > 0, "Empty archive.");
@@ -236,7 +249,16 @@ sealed class SevenZip
                 listing.Add(line);
             });
             var expected = Inspect(listing, options.ExpandedBudget, options.MaxEntries, options.MaxCompressionRatio);
-            foreach (var path in expected.Keys) Guard.Child(dest, path);
+            var listedParents = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var path in expected.Keys)
+            {
+                Guard.Child(dest, path);
+                int slash=path.LastIndexOf('/');
+                while(slash>0) { listedParents.Add(path.Substring(0,slash)); slash=path.LastIndexOf('/',slash-1); }
+            }
+            foreach(var entry in expected)
+                Guard.Require(entry.Value != -2 || !listedParents.Contains(entry.Key),
+                    "Archive deletion marker overlaps payload: " + entry.Key);
             string extractRoot = options.StripSingleTopLevel || !String.IsNullOrEmpty(options.ExpectedTopLevel)
                 ? dest + ".raw-" + Guid.NewGuid().ToString("N")
                 : dest;
@@ -252,7 +274,13 @@ sealed class SevenZip
                     Guard.Require(expected.TryGetValue(key, out length) && new FileInfo(file).Length == length, "Archive contents changed: " + key);
                     expected.Remove(key);
                 }
-                Guard.Require(expected.Values.All(x => x < 0), "Incomplete extraction.");
+                // Some writers omit directory attributes, but a listed zero-byte
+                // parent with listed descendants is demonstrably a directory, not a missing file.
+                var missing = expected.Where(e => e.Value >= 0 &&
+                    !(e.Value == 0 && Directory.Exists(Guard.Child(extractRoot,e.Key)) &&
+                      listedParents.Contains(e.Key))).Select(e => e.Key).ToArray();
+                Guard.Require(missing.Length == 0, "Incomplete extraction (" + missing.Length +
+                    " missing files): " + String.Join("; ", missing.Take(4)));
                 if (extractRoot != dest)
                     PromoteStrippedTopLevel(extractRoot, dest, options.ExpectedTopLevel, token);
             }

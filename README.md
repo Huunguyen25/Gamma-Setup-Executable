@@ -55,3 +55,9 @@ The executable embeds the checksum-checked reduced 7zr extractor. The test suite
 - The pinned profile and maker list control ordering. Only matching API records enrich archive metadata. Hosts can change, throttle, or require manual interaction. Unresolved enabled mod folders prevent completion.
 - The four core repositories and overlay order, special mod variants, real RAR archives, MO2 first launch and the game main menu still require authorized live validation. Maintenance functions for receipt-based installs are not all integrated with the live wizard.
 
+
+### Recovering blocked or missing mod archives
+
+A Cloudflare challenge triggers a five-minute local cooldown (unless the provider supplies Retry-After). Resume can still install GitHub or locally available archives during this period. Opening a source in your regular browser remains the supported manual path; no challenge bypass is attempted. The pending list includes available MD5 compatibility checksums. Use **Import folder** to match downloaded archives by name and published checksum, including browser duplicate names; no copying or deleting the imported archives. For archives without a published digest, use **Choose archive** for the specific mod. The selected import folder is remembered in the cache.
+
+Catalog enrichment now tolerates changes in row numbering while requiring an unambiguous matching source and extraction instructions. The stale Mark Switch GitHub URL is corrected to its renamed repository (same repository ID and main branch). The original pinned mod folder and instructions are retained. 7-Zip validation distinguishes directory and deletion metadata from empty files and reports missing paths rather than just “Incomplete extraction.”

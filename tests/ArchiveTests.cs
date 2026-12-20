@@ -140,6 +140,8 @@ static class ArchiveTests
         // 12. Extracting .7z into a non-existent nested parent directory creates it automatically.
         string nestedSrcDir = Directory.CreateDirectory(Path.Combine(dir, "nested_src")).FullName;
         File.WriteAllText(Path.Combine(nestedSrcDir, "ok.txt"), "hello");
+        File.WriteAllBytes(Path.Combine(nestedSrcDir, "empty.txt"), new byte[0]);
+        Directory.CreateDirectory(Path.Combine(nestedSrcDir, "empty folder"));
         string nested7z = Path.Combine(dir, "nested.7z");
         using (var proc = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(sevenZipPath, "a -t7z -bd -bso0 \"" + nested7z + "\" .") { WorkingDirectory = nestedSrcDir, UseShellExecute = false }))
         {
@@ -147,7 +149,11 @@ static class ArchiveTests
             if (proc.ExitCode != 0) throw new Exception("nested 7z pack failed");
         }
         string nestedOut = Path.Combine(dir, "missing_parent", "deep", "out");
-        extractor.Extract(nested7z, Guard.Digest(nested7z, none), nestedOut, 10000, none);
+        string renamed=Path.Combine(dir,"nested.zip");
+        File.Move(nested7z,renamed);
+        extractor.Extract(renamed, Guard.Digest(renamed, none), nestedOut, 10000, none);
         Assert(File.ReadAllText(Path.Combine(nestedOut, "ok.txt")) == "hello", "7z extract creates missing parent working directory");
+        Assert(File.Exists(Path.Combine(nestedOut,"empty.txt")) && Directory.Exists(Path.Combine(nestedOut,"empty folder")),
+            "7z payload in ZIP-named cache preserves empty files and directories");
     }
 }

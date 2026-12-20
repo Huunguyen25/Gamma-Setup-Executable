@@ -97,6 +97,8 @@ static class LiveSupport
 
     public static bool MatchesArchive(string file,string md5,CancellationToken token)
     {
+        if(!File.Exists(file)) return false;
+        Guard.Plain(file);
         if(!HasPayload(file)) return false;
         return String.IsNullOrEmpty(md5) || Guard.Md5Digest(file,token).Equals(md5,StringComparison.OrdinalIgnoreCase);
     }
@@ -154,21 +156,67 @@ static class LiveSupport
     public static List<Mod> Resolve(string maker,string tsv)
     {
         var mods=Catalog.Parse(maker);
-        if(String.IsNullOrWhiteSpace(tsv)) return mods;
-        List<Mod> live;
-        try { live=Catalog.Parse(tsv); }
-        catch(InvalidDataException) { return mods; }
-        var byNumber=live.ToDictionary(m=>m.Number);
+        List<Mod> live=null;
+        if(!String.IsNullOrWhiteSpace(tsv))
+            try { live=Catalog.Parse(tsv); }
+            catch(InvalidDataException) { }
+        if(live!=null)
+        {
+            // Category insertion changes row numbers. Match immutable source and installation
+            // instructions instead; accept only an unambiguous published archive identity.
+            var bySource=live.ToLookup(m=>m.Source,StringComparer.Ordinal);
+            foreach(var mod in mods)
+            {
+                var matches=bySource[mod.Source].Where(row=>row.Name==mod.Name &&
+                    row.Patch==mod.Patch && row.Selections.SequenceEqual(mod.Selections) &&
+                    (String.IsNullOrEmpty(mod.Md5) || mod.Md5==row.Md5) &&
+                    !String.IsNullOrEmpty(row.Md5) && !String.IsNullOrEmpty(row.Archive)).ToArray();
+                if(matches.Length==0 || matches.Select(row=>row.Archive+"|"+row.Md5).Distinct(StringComparer.Ordinal).Count()!=1) continue;
+                mod.Archive=matches[0].Archive;
+                mod.Md5=matches[0].Md5;
+            }
+        }
         foreach(var mod in mods)
         {
-            Mod row;
-            if(!byNumber.TryGetValue(mod.Number,out row) || row.Source!=mod.Source ||
-               row.Folder!=mod.Folder || !row.Selections.SequenceEqual(mod.Selections) ||
-               (mod.Md5!=null && mod.Md5!=row.Md5)) continue;
-            if(!String.IsNullOrEmpty(row.Archive)) mod.Archive=row.Archive;
-            if(!String.IsNullOrEmpty(row.Md5)) mod.Md5=row.Md5;
+            // GitHub repository ID 849555365: old URL redirects to the renamed repository.
+            // Preserve the upstream branch and extraction wrapper, not a different mod/version.
+            if(mod.Source=="https://github.com/andtheherois/Mark-Switch-10-GAMMA-ver./archive/refs/heads/main.zip" &&
+               mod.Name=="Mark Switch")
+            {
+                mod.Source="https://github.com/andtheherois/Mark-Switch-10-GAMMA-version/archive/refs/heads/main.zip";
+                mod.Page="https://github.com/andtheherois/Mark-Switch-10-GAMMA-version";
+            }
         }
         return mods;
+    }
+
+    // Match explicitly chosen folders and browser Downloads only by published MD5.
+    // A browser may save foo (1).zip or the upstream filename instead of the cache name.
+    public static string FindImportedArchive(string folder,string name,string source,string md5,CancellationToken token)
+    {
+        if(String.IsNullOrEmpty(folder) || String.IsNullOrEmpty(md5) || !Directory.Exists(folder)) return null;
+        try
+        {
+            Guard.Plain(folder);
+            var names=new HashSet<string>(StringComparer.OrdinalIgnoreCase){name};
+            Uri url;
+            if(Uri.TryCreate(source,UriKind.Absolute,out url))
+            {
+                var upstream=Path.GetFileName(Uri.UnescapeDataString(url.AbsolutePath));
+                if(new[]{".zip",".7z",".rar"}.Contains(Path.GetExtension(upstream),StringComparer.OrdinalIgnoreCase)) names.Add(upstream);
+            }
+            foreach(var file in Directory.EnumerateFiles(folder))
+            {
+                token.ThrowIfCancellationRequested();
+                var filename=Path.GetFileName(file);
+                var normalized=System.Text.RegularExpressions.Regex.Replace(filename,@" \(\d+\)(?=\.[^.]+$)","");
+                if(!names.Contains(filename) && !names.Contains(normalized)) continue;
+                try { if(MatchesArchive(file,md5,token)) return file; }
+                catch(Exception ex) when(ex is IOException || ex is UnauthorizedAccessException || ex is InvalidDataException) { }
+            }
+        }
+        catch(Exception ex) when(ex is IOException || ex is UnauthorizedAccessException || ex is InvalidDataException) { }
+        return null;
     }
 
     public static bool HasPayload(string file)
@@ -254,8 +302,9 @@ sealed class ModDbCircuit
         if(String.IsNullOrEmpty(cooldownPath) || !File.Exists(cooldownPath)) return;
         DateTime until;
         Guard.Plain(cooldownPath);
-        if(DateTime.TryParse(File.ReadAllText(cooldownPath),null,System.Globalization.DateTimeStyles.RoundtripKind,out until) && until.ToUniversalTime()>DateTime.UtcNow)
-        { Paused=true; Reason="Provider cooldown until "+until.ToUniversalTime().ToString("u"); }
+        string[] saved=File.ReadAllLines(cooldownPath);
+        if(saved.Length>0 && DateTime.TryParse(saved[0],null,System.Globalization.DateTimeStyles.RoundtripKind,out until) && until.ToUniversalTime()>DateTime.UtcNow)
+        { Paused=true; Reason=(saved.Length>1 && saved[1]=="challenge"?"Cloudflare challenge; local cooldown until ":"Provider cooldown until ")+until.ToUniversalTime().ToString("u"); }
     }
     public bool Paused {get;private set;}
     public string Reason {get;private set;}
@@ -268,16 +317,16 @@ sealed class ModDbCircuit
     public void Success() { failures=0; }
     public void Block(SourceHttpException failure)
     {
-        TimeSpan wait=failure.RetryAfter??TimeSpan.FromMinutes(1);
+        TimeSpan wait=failure.RetryAfter??TimeSpan.FromMinutes(failure.Kind==DownloadFailureKind.Challenge?5:1);
         if(wait<TimeSpan.Zero) wait=TimeSpan.Zero;
-        if(failure.Kind==DownloadFailureKind.RateLimited || failure.RetryAfter.HasValue)
+        if(failure.Kind==DownloadFailureKind.RateLimited || failure.Kind==DownloadFailureKind.Challenge || failure.RetryAfter.HasValue)
         {
             // Store the provider's cooldown across resume clicks. This is one small write per restriction.
             DateTime until=DateTime.UtcNow.Add(wait>TimeSpan.FromDays(365)?TimeSpan.FromDays(365):wait);
-            Paused=true; Reason=failure.Message+"; retry after "+until.ToString("u");
+            Paused=true; Reason=failure.Message+"; "+(failure.Kind==DownloadFailureKind.Challenge && !failure.RetryAfter.HasValue?"local cooldown until ":"retry after ")+until.ToString("u");
             if(!String.IsNullOrEmpty(cooldownPath))
             {
-                try { Guard.AtomicWriteAllText(cooldownPath,until.ToString("o")); }
+                try { Guard.AtomicWriteAllText(cooldownPath,until.ToString("o")+(failure.Kind==DownloadFailureKind.Challenge && !failure.RetryAfter.HasValue?Environment.NewLine+"challenge":"")); }
                 catch(IOException) { Reason+=" (could not save cooldown)"; }
                 catch(UnauthorizedAccessException) { Reason+=" (could not save cooldown)"; }
             }

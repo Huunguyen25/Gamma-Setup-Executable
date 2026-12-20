@@ -124,7 +124,7 @@ sealed class LiveFlowTests : HttpMessageHandler
                 "provider pauses after three HTTP failures and defers remaining requests");
             Check(paused.ManualDownloads.Count(m=>m.Reason.Contains("HTTP 403"))==5,
                 "actual HTTP status preserved instead of empty response");
-            Check(events.Any(e=>e.Title.StartsWith("Processed") && e.Detail.StartsWith("Pending:")),"progress distinguishes failed work");
+            Check(events.Any(e=>e.Title.StartsWith("Checked") && e.Detail.StartsWith("Pending:") && e.Percent<100),"progress distinguishes failed work");
             var breaker=new ModDbCircuit(); breaker.Failure("HTTP 429",true);
             Check(breaker.Paused,"rate limit pauses provider immediately");
             var stamp=String.Join("|",new[]{SpecialRepos.StalkerGamma,SpecialRepos.GammaSetup,SpecialRepos.GammaLargeFilesV2,SpecialRepos.TeivazGunslinger}.Select(r=>r.CommitSha))+"|"+Catalog.Hashes[Catalog.Maker];

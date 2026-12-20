@@ -536,7 +536,7 @@ class Wizard : Form
                     var reason=LabelAt(body,"",3,151,683,80,10,Color.White);
                     foreach(var item in outcome.ManualDownloads) items.Items.Add((item.Deferred?"Deferred — ":"Failed — ")+item.Name+"   •   "+item.FileName);
                     Func<ManualDownloadItem> current=()=>outcome.ManualDownloads[items.SelectedIndex];
-                    items.SelectedIndexChanged+=(o,e)=>{ if(items.SelectedIndex>=0) reason.Text=current().Reason; };
+                    items.SelectedIndexChanged+=(o,e)=>{ if(items.SelectedIndex>=0) reason.Text=current().Reason+(String.IsNullOrEmpty(current().ExpectedMd5)?"":"\r\nMD5: "+current().ExpectedMd5); };
                     items.SelectedIndex=0;
                     ButtonAt(body,"Open source",4,236,170,40,()=>{
                         Uri direct;
@@ -555,6 +555,20 @@ class Wizard : Form
                             reason.Text="Selected "+dialog.SafeFileName+". Setup will check it on retry.";
                         }
                     },true);
+                    ButtonAt(body,"Import folder…",374,236,180,40,()=>{
+                        using(var dialog=new FolderBrowserDialog {Description="Choose a folder containing downloaded mod archives. Matching published checksums are required."})
+                        {
+                            if(dialog.ShowDialog(this)!=DialogResult.OK) return;
+                            try
+                            {
+                                Guard.Plain(dialog.SelectedPath);
+                                Guard.AtomicWriteAllText(Path.Combine(cacheDir,"import-folder.txt"),dialog.SelectedPath);
+                                reason.Text="Import folder selected. Resume to match and verify archives without copying them.";
+                            }
+                            catch(Exception ex) when(ex is IOException || ex is UnauthorizedAccessException || ex is InvalidDataException)
+                            { Info("Could not save import folder: "+ex.Message); }
+                        }
+                    });
                 }
                 string folder=Path.Combine(cacheDir,"downloads");
                 ButtonAt(body,"Downloads",4,288,170,42,()=>Process.Start(new ProcessStartInfo(folder){UseShellExecute=true}));
