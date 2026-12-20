@@ -5,11 +5,18 @@ permissions:
 jobs:
   build:
     runs-on: windows-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
-      - run: .\build.cmd
+      - name: Compile wizard and test mirror switching
+        shell: pwsh
+        run: |
+          ./Build.ps1
+          ./Build.ps1 -TestBuild
+          ./Smoke.exe --mirrors
+          if ($LASTEXITCODE) { throw "Mirror regression failed" }
       - uses: actions/upload-artifact@v4
         with:
-          name: GammaWizard
-          path: GammaWizard.exe
+          name: GammaSetup
+          path: GammaSetup.exe
           if-no-files-found: error
