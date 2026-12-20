@@ -86,9 +86,9 @@ class Wizard : Form
 {
     public static readonly Color Bg = Color.FromArgb(20, 25, 26), Gold = Color.FromArgb(245, 191, 77), Card = Color.FromArgb(33, 40, 41), Muted = Color.FromArgb(171, 186, 184), Mint = Color.FromArgb(136, 214, 173);
     readonly Panel body = new Panel { Location = new Point(38, 122), Size = new Size(694, 355) };
-    readonly TextBox path = new TextBox { Text = @"C:\Games", BackColor = Card, ForeColor = Color.White, BorderStyle = BorderStyle.None, Font = new Font("Segoe UI", 12) };
+    readonly TextBox path = new TextBox { Text = LiveSupport.ChooseRoot(@"C:\Games"), BackColor = Card, ForeColor = Color.White, BorderStyle = BorderStyle.None, Font = new Font("Segoe UI", 12) };
     readonly Button back, next;
-    readonly Label step, footerNote;
+    readonly Label step;
     readonly List<string> recentLogs = new List<string>();
     string root, customCacheDir, archive;
     int page; // 0=Home, 1=Results, 2=Progress, 3=Maintenance
@@ -115,7 +115,7 @@ class Wizard : Form
         step = LabelAt(this, "", 414, 33, 316, 32, 10, Gold, true);
         step.TextAlign = ContentAlignment.MiddleRight;
         Controls.Add(body);
-        footerNote = LabelAt(this, "Independent installer  •  Beta", 38, 499, 340, 40, 9, Muted);
+        LabelAt(this, "Independent installer  •  Beta", 38, 499, 340, 40, 9, Muted);
         back = ButtonAt(this, "Close", 386, 496, 112, 46, () =>
         {
             if (stop != null) { stop.Cancel(); back.Enabled = false; }
@@ -217,15 +217,15 @@ class Wizard : Form
     void LocationPage()
     {
         StartPage(0, "SETUP", "Install G.A.M.M.A.", "Install G.A.M.M.A.   →");
-        LabelAt(body, "Pick a folder and click Install. We'll download Anomaly, Mod Organizer 2, and G.A.M.M.A. automatically.", 1, 48, 690, 40, 11, Muted);
+        LabelAt(body, "Choose one folder for the game, mods and download cache. You can resume an interrupted setup.", 1, 48, 690, 40, 11, Muted);
 
         var box = Put(body, new Panel { BackColor = Card }, 2, 98, 555, 48);
         Put(box, path, 14, 12, 526, 26);
         ButtonAt(body, "Browse…", 568, 98, 124, 48, () =>
         {
-            using (var dialog = new FolderBrowserDialog { Description = "Choose a folder where Anomaly and GAMMA will be installed", SelectedPath = path.Text })
+            using (var dialog = new FolderBrowserDialog { Description = "Choose a parent for STALKER or select your previous install folder to resume", SelectedPath = path.Text })
                 if (dialog.ShowDialog(this) == DialogResult.OK)
-                    path.Text = dialog.SelectedPath;
+                    path.Text = LiveSupport.ChooseRoot(dialog.SelectedPath);
         });
 
         preview = LabelAt(body, "", 3, 158, 688, 52, 10, Mint);
@@ -262,12 +262,13 @@ class Wizard : Form
                 using (var dialog = new FolderBrowserDialog { Description = "Optional separate download cache folder" })
                     if (dialog.ShowDialog(this) == DialogResult.OK) { customCacheDir = dialog.SelectedPath; UpdatePath(); }
             });
-            ButtonAt(adv, cacheMode == CacheMode.Standard ? "Standard" : "Minimal", 218, 12, 92, 36, () =>
+            ButtonAt(adv, "Open cache", 218, 12, 106, 36, () =>
             {
-                cacheMode = cacheMode == CacheMode.Standard ? CacheMode.Minimal : CacheMode.Standard;
-                LocationPage();
+                string folder=ActiveCacheDir(Install.Validate(path.Text));
+                if(Directory.Exists(folder)) Process.Start(new ProcessStartInfo(folder){UseShellExecute=true});
+                else Info("The cache is created when setup starts. It stores downloaded files for retries.");
             });
-            ButtonAt(adv, "Check sources", 316, 12, 126, 36, async () =>
+            ButtonAt(adv, "Sources", 330, 12, 112, 36, async () =>
             {
                 try { await RunReview(false); } catch (Exception e) { Info(e.Message); }
             });
@@ -294,16 +295,19 @@ class Wizard : Form
             var disk = new DriveInfo(Path.GetPathRoot(dir));
             string free = StoragePreflight.FormatBytes(disk.AvailableFreeSpace);
             preview.ForeColor = disk.AvailableFreeSpace >= 120L * 1024 * 1024 * 1024 ? Mint : Gold;
-            preview.Text = "Installs to:  " + Path.Combine(dir, "Anomaly") + "   &   " + Path.Combine(dir, "GAMMA") + "\r\n" +
-                free + " free on " + Path.GetPathRoot(dir) + "   •   " + (cacheMode == CacheMode.Standard ? "Standard (~150 GB)" : "Minimal (~100 GB)");
-
+            bool resume=LiveSupport.InProgress(dir);
+            bool complete=LiveSupport.Complete(dir);
+            next.Text=complete ? "Open MO2" : resume ? "Resume setup   →" : "Install G.A.M.M.A.   →";
+            preview.Text = (resume ? "Resume here" : "Game folders") + "   •   Anomaly  +  GAMMA   •   " + free + " free" +
+                "\r\nCache   " + ActiveCacheDir(dir) + "   •   Keeps downloads for retries";
             if (detectedHint != null)
             {
                 string foundAnomaly = LiveInstaller.TryFindLocalAnomaly(dir, ActiveCacheDir(dir), archive);
                 bool has7z = new SevenZip(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "7zr.exe")).HasFullExtractor;
                 var notes = new List<string>();
-                if (foundAnomaly != null) notes.Add("✓ Found " + Path.GetFileName(foundAnomaly) + " (will reuse it)");
-                if (!has7z) notes.Add("Tip: install 7-Zip (7-zip.org) to auto-extract .rar mods");
+                if (resume) notes.Add("Existing files detected. Keep this location to resume.");
+                else if (foundAnomaly != null) notes.Add("✓ Found " + Path.GetFileName(foundAnomaly) + " (will reuse it)");
+                if (!has7z) notes.Add("RAR files may need 7-Zip.");
                 detectedHint.ForeColor = foundAnomaly != null ? Mint : Muted;
                 detectedHint.Text = String.Join("   •   ", notes);
             }
@@ -415,7 +419,7 @@ class Wizard : Form
         {
             bool hasAnomaly = File.Exists(Path.Combine(dir, "Anomaly", "bin", "AnomalyDX11.exe"));
             bool hasMo2 = File.Exists(Path.Combine(dir, "GAMMA", "ModOrganizer.exe"));
-            if (hasAnomaly && !hasMo2)
+            if (hasAnomaly && (!hasMo2 || !LiveSupport.Complete(dir)))
                 Info("Anomaly 1.5.3 is extracted in " + dir + ", but G.A.M.M.A. setup hasn't finished yet.\r\n\r\nClick 'Install G.A.M.M.A.' to continue from where it left off.");
             else if (hasAnomaly && hasMo2)
                 Info("A live G.A.M.M.A. installation was found in " + dir + ".\r\n\r\nFull file-by-file repair only applies to receipt-tracked installs, so your files were left untouched.");
@@ -445,7 +449,13 @@ class Wizard : Form
 
     Task Advance()
     {
+        if (page == 1 && next.Text=="Try again") return RunLiveInstall();
         if (page == 1 || page == 3) { LocationPage(); return Task.CompletedTask; }
+        if(LiveSupport.Complete(Install.Validate(path.Text)))
+        {
+            Mo2Launcher.LaunchPortable(Install.Validate(path.Text));
+            return Task.CompletedTask;
+        }
         return RunLiveInstall();
     }
 
@@ -453,7 +463,7 @@ class Wizard : Form
     {
         if (stop != null) return;
         root = Install.Validate(path.Text);
-        string cacheDir = ActiveCacheDir(root);
+        string cacheDir = Install.Validate(ActiveCacheDir(root));
         StartPage(2, "INSTALLING", "Setting up G.A.M.M.A.", "Working…");
         next.Enabled = false;
         var stepLbl = LabelAt(body, "Preparing…", 3, 62, 680, 32, 13, Color.White, true);
@@ -490,17 +500,22 @@ class Wizard : Form
 
         try
         {
-            string sevenZr = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "7zr.exe");
+
             var outcome = await Task.Run(async () =>
             {
                 Install.CheckDrive(root);
-                var installer = new LiveInstaller(sevenZr);
-                return await installer.RunAsync(root, cacheDir, archive, cacheMode, token, progress.Report);
+                var tools=Directory.CreateDirectory(Path.Combine(Path.GetTempPath(),"gs-"+Guid.NewGuid().ToString("N")));
+                try
+                {
+                    var installer = new LiveInstaller(LiveSupport.Tool(tools.FullName));
+                    return await installer.RunAsync(root, cacheDir, archive, cacheMode, token, progress.Report);
+                }
+                finally { try { tools.Delete(true); } catch(IOException) {} catch(UnauthorizedAccessException) {} }
             });
 
             if (outcome.ManualDownloads.Count == 0 && outcome.Succeeded)
             {
-                StartPage(1, "READY", "G.A.M.M.A. is ready!", "Start over");
+                StartPage(1, "INSTALLED", "Installation finished", "Back");
                 LabelAt(body, outcome.Summary + "\r\n\r\nInstalled mods: " + (outcome.InstalledMods + outcome.SkippedMods) +
                     "\r\nLocation: " + root + "\r\n\r\nClick Play below to open Mod Organizer 2 with the G.A.M.M.A. profile.", 3, 60, 685, 190, 11, Mint);
                 ButtonAt(body, "Play G.A.M.M.A.", 4, 286, 220, 46, () => Mo2Launcher.LaunchPortable(root), true);
@@ -508,26 +523,27 @@ class Wizard : Form
             }
             else
             {
-                StartPage(1, "ONE STEP LEFT", outcome.ManualDownloads.Count > 0 ? "A quick download is needed" : "Setup paused", "Try again");
+                StartPage(1, "PAUSED", "Setup needs attention", "Try again");
                 string firstUrl = outcome.ManualDownloads.Count > 0 ? outcome.ManualDownloads[0].Url : null;
-                string previewItems = String.Join("\r\n", outcome.ManualDownloads.Take(6).Select(m => "• " + m.Name + "  (" + m.FileName + ")"));
+                string previewItems = String.Join("\r\n", outcome.ManualDownloads.Take(2).Select(m => "• " + m.FileName + "  —  " + m.Reason));
                 LabelAt(body, outcome.Summary + (previewItems.Length > 0 ? "\r\n\r\n" + previewItems : "") +
-                    (outcome.ManualDownloads.Count > 6 ? "\r\n…and " + (outcome.ManualDownloads.Count - 6) + " more." : "") +
+                    (outcome.ManualDownloads.Count > 2 ? "\r\n…and " + (outcome.ManualDownloads.Count - 2) + " more." : "") +
                     (outcome.MissingFullSevenZip ? "\r\n\r\nInstall 7-Zip (7-zip.org) to extract .rar mods automatically." : ""),
                     3, 56, 685, 210, 10, Color.White);
-                if (!String.IsNullOrEmpty(firstUrl))
+                Uri direct;
+                if (Uri.TryCreate(firstUrl,UriKind.Absolute,out direct) && direct.Scheme=="https" && (direct.Host=="github.com" || direct.Host=="www.moddb.com"))
                     ButtonAt(body, "Open download page", 4, 288, 200, 42, () => Process.Start(new ProcessStartInfo(firstUrl) { UseShellExecute = true }), true);
-                ButtonAt(body, "Open folder", 216, 288, 140, 42, () => Process.Start(new ProcessStartInfo(root) { UseShellExecute = true }));
-                if (outcome.MissingFullSevenZip)
-                    ButtonAt(body, "Get 7-Zip", 368, 288, 120, 42, () => Process.Start(new ProcessStartInfo("https://www.7-zip.org/") { UseShellExecute = true }));
-                if (Mo2Launcher.CanLaunch(root, out _))
-                    ButtonAt(body, "Play (MO2)", 500, 288, 140, 42, () => Mo2Launcher.LaunchPortable(root));
+                string folder=Path.Combine(cacheDir,"downloads");
+                ButtonAt(body,"Downloads",216,288,138,42,()=>Process.Start(new ProcessStartInfo(folder){UseShellExecute=true}));
+                string list=Path.Combine(cacheDir,outcome.ManualCount>0?"pending-downloads.txt":"missing-mods.txt");
+                if(File.Exists(list)) ButtonAt(body,"Full list",366,288,120,42,()=>Process.Start(new ProcessStartInfo(list){UseShellExecute=true}));
+                if(outcome.MissingFullSevenZip) ButtonAt(body,"Get 7-Zip",500,288,144,42,()=>Process.Start(new ProcessStartInfo("https://www.7-zip.org/"){UseShellExecute=true}));
             }
         }
         catch (OperationCanceledException)
         {
             LocationPage();
-            Info("Paused. Finished downloads are saved — click Install anytime to continue.");
+            Info(token.IsCancellationRequested ? "Paused. Resume here to reuse your downloads." : "The download timed out. Resume here to retry.");
         }
         catch (Exception ex)
         {
@@ -542,7 +558,7 @@ class Wizard : Form
     {
         if (stop != null) return;
         root = Install.Validate(path.Text);
-        string cacheDir = ActiveCacheDir(root);
+        string cacheDir = Install.Validate(ActiveCacheDir(root));
         StartPage(2, "CHECK", verify ? "Checking installed files" : "Checking sources", "Working…");
         next.Enabled = false;
         var status = LabelAt(body, "Working…", 3, 76, 680, 160, 11, Mint);
@@ -560,7 +576,7 @@ class Wizard : Form
                     {
                         bool hasAnomaly = File.Exists(Path.Combine(root, "Anomaly", "bin", "AnomalyDX11.exe"));
                         bool hasMo2 = File.Exists(Path.Combine(root, "GAMMA", "ModOrganizer.exe"));
-                        if (hasAnomaly && !hasMo2)
+                        if (hasAnomaly && (!hasMo2 || !LiveSupport.Complete(root)))
                             throw new Exception("Anomaly 1.5.3 is extracted, but G.A.M.M.A. setup hasn't finished yet.\r\nClick 'Install G.A.M.M.A.' to continue.");
                         if (hasAnomaly && hasMo2)
                             return "Found Anomaly 1.5.3 and Mod Organizer 2 in " + root + ".\r\n(Live installs don't have a checksum receipt yet, so files were left untouched.)";

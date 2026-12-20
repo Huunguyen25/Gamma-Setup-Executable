@@ -55,6 +55,7 @@ class Offline
         HttpFixtures.Run(root);
         HttpResilienceTests.Run(root);
         ArchiveTests.Run(root, tool);
+        LiveFlowTests.Run(tool);
         ConfigAndRepairTests.Run(root);
         LifecycleTests.Run(root, tool);
         foreach(string name in new[]{"../x","..\\x","/x","C:\\file","\\\\server\\dir","file:ads","AUX.txt","x. ","ok/../x","bin//x"})

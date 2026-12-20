@@ -232,8 +232,7 @@ static class Mo2Launcher
             return false;
         }
         string receiptPath = Path.Combine(installRoot, "install.json");
-        string liveReceiptPath = Path.Combine(installRoot, "install-live.json");
-        if (!File.Exists(receiptPath) && !File.Exists(liveReceiptPath))
+        if (!File.Exists(receiptPath) && !LiveSupport.Complete(installRoot))
         {
             reason = "No installation found yet.";
             return false;

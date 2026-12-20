@@ -350,7 +350,7 @@ sealed class Cache
         Guard.Require(options.AllowedHosts.Contains(uri.Host), "Unauthorized download host: " + uri.Host);
     }
 
-    async Task<HttpResponseMessage> SendWithRedirectsAndRetries(string url, long resumeFrom, PartialMeta prevMeta, CancellationToken token)
+    internal async Task<HttpResponseMessage> SendWithRedirectsAndRetries(string url, long resumeFrom, PartialMeta prevMeta, CancellationToken token)
     {
         string currentUrl = url;
         int redirects = 0;

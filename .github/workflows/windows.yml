@@ -23,7 +23,7 @@ jobs:
           if ($LASTEXITCODE) { throw "Offline tests failed" }
       - uses: actions/upload-artifact@v4
         with:
-          name: GammaSetup-source-review
+          name: GammaSetup-Windows-x64
           path: |
             GammaSetup.exe
             README.md

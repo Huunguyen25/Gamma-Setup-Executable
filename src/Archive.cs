@@ -22,6 +22,7 @@ sealed class ArchiveOptions
     public long ExpandedBudget;
     public bool StripSingleTopLevel;
     public string ExpectedTopLevel;
+    public Func<string,string> ProjectPath { get; set; }
     public string ExpectedMd5 { get; set; }
     public int MaxEntries = 300000;
     public long MaxCompressionRatio = 250;
@@ -279,6 +280,12 @@ sealed class SevenZip
             using (var zip = new ZipArchive(input, ZipArchiveMode.Read, true))
             {
                 Guard.Require(zip.Entries.Count > 0 && zip.Entries.Count <= options.MaxEntries, "Empty or oversized ZIP archive.");
+                // Validate every original name before mapping. Never materialize GitHub's
+                // repo-SHA wrapper or append a second GUID to the extraction directory.
+                string wrapper = null;
+                bool strip = options.StripSingleTopLevel || !String.IsNullOrEmpty(options.ExpectedTopLevel);
+                var outputs = new Dictionary<ZipArchiveEntry,string>();
+                var mapped = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                 var seen = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
                 foreach (var entry in zip.Entries)
                 {
@@ -303,26 +310,36 @@ sealed class SevenZip
                         Guard.Require(entry.Length / entry.CompressedLength <= options.MaxCompressionRatio, "Suspicious compression ratio in ZIP entry: " + safe);
                     budget -= entry.Length;
                     seen.Add(safe, isDir ? -1 : entry.Length);
-                    Guard.Child(dest, safe);
+                    if (strip)
+                    {
+                        int slash = safe.IndexOf('/');
+                        var top = slash < 0 ? safe : safe.Substring(0, slash);
+                        if (wrapper == null) wrapper = top;
+                        var expected = options.ExpectedTopLevel;
+                        Guard.Require(wrapper == top && (slash >= 0 || isDir) &&
+                            (String.IsNullOrEmpty(expected) || top.Equals(expected, StringComparison.OrdinalIgnoreCase) ||
+                             top.StartsWith(expected + "-", StringComparison.OrdinalIgnoreCase)),
+                            "Unexpected ZIP root: " + top + ". Expected " + expected);
+                        if (slash < 0) continue;
+                        safe = safe.Substring(slash + 1);
+                    }
+                    if (options.ProjectPath != null) safe = options.ProjectPath(safe);
+                    if (safe == null) continue;
+                    var output = Guard.Child(dest, safe);
+                    Guard.Require(mapped.Add(output), "Duplicate output: " + safe);
+                    outputs.Add(entry, output);
                 }
-                Guard.Require(seen.Count > 0, "Empty ZIP archive.");
-
-                string extractRoot = options.StripSingleTopLevel || !String.IsNullOrEmpty(options.ExpectedTopLevel)
-                    ? dest + ".raw-" + Guid.NewGuid().ToString("N")
-                    : dest;
-                Directory.CreateDirectory(extractRoot);
+                Guard.Require(outputs.Count > 0, "No matching content in ZIP archive.");
+                Directory.CreateDirectory(dest);
                 try
                 {
                     var buffer = new byte[131072];
-                    foreach (var entry in zip.Entries)
+                    foreach (var pair in outputs)
                     {
                         token.ThrowIfCancellationRequested();
-                        string raw = entry.FullName.Replace('\\', '/');
-                        bool isDir = raw.EndsWith("/");
-                        string trimmed = isDir ? raw.TrimEnd('/') : raw;
-                        if (trimmed.Length == 0) continue;
-                        string safe = Guard.Relative(trimmed);
-                        string target = Guard.Child(extractRoot, safe);
+                        var entry = pair.Key;
+                        var target = pair.Value;
+                        bool isDir = entry.FullName.EndsWith("/") || entry.FullName.EndsWith("\\");
                         if (isDir)
                         {
                             Directory.CreateDirectory(target);
@@ -338,21 +355,16 @@ sealed class SevenZip
                             {
                                 token.ThrowIfCancellationRequested();
                                 written += n;
-                                Guard.Require(written <= entry.Length, "ZIP entry exceeded declared size: " + safe);
+                                Guard.Require(written <= entry.Length, "ZIP entry exceeded declared size: " + entry.FullName);
                                 fs.Write(buffer, 0, n);
                             }
                         }
-                        Guard.Require(written == entry.Length, "ZIP entry shorter than declared size: " + safe);
+                        Guard.Require(written == entry.Length, "ZIP entry shorter than declared size: " + entry.FullName);
                     }
-                    if (extractRoot != dest)
-                        PromoteStrippedTopLevel(extractRoot, dest, options.ExpectedTopLevel, token);
                 }
                 catch
                 {
-                    if (extractRoot != dest && Directory.Exists(extractRoot))
-                    {
-                        try { Directory.Delete(extractRoot, true); } catch { }
-                    }
+                    try { Directory.Delete(dest, true); } catch (IOException) { } catch (UnauthorizedAccessException) { }
                     throw;
                 }
             }
