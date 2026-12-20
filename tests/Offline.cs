@@ -52,6 +52,7 @@ class Offline
     }
     static void Test()
     {
+        StandardTests.Run(root);
         HttpFixtures.Run(root);
         HttpResilienceTests.Run(root);
         ModDbRecoveryTests.Run(root);

@@ -1,8 +1,12 @@
-# GAMMA Setup • independent Windows installer
+# GAMMA Setup • Standard + Advanced Windows installer
 
-Experimental Windows x64 build. The live wizard downloads Anomaly, Mod Organizer 2, GAMMA repositories and individual mods. No RC3 bootstrap archive, separate GAMMA launcher or third-party installer CLI is required. A complete game installation and launch remain unverified.
+Experimental Windows x64 build. **Standard is the default:** it restores the original main-branch Anomaly 1.5.3 / GAMMA RC3 download and SHA-256 verification workflow, including MediaFire, Gofile and MEGA choices and local archive selection. RC3 is a bootstrap archive, not a fully installed modpack. The official GAMMA launcher performs the remaining mod installation and may still require network access or user interaction. No game content is bundled.
 
-## Install or resume
+**Standard workflow:** choose a fresh folder, review the archives, and start setup. Archives are kept by default in the install root's `.gamma-standard-cache`. Standard starts Anomaly DX11 directly when user.ltx is missing, waits for a responsive window and settings generation, requests a normal close, and verifies the settings file. It binds the portable MO2 game path while preserving unrelated INI sections, then attempts the official launcher’s First Install Initialization and Install / Update GAMMA using exact accessible controls. It may select a recognized MO2 folder picker and closes MO2 only after recognizing its main window and validating the selected game path. Existing RC3 installations without a Standard checkpoint are not automatically reinitialized. If controls, game startup, permissions, or official completion cannot be verified, the wizard pauses with manual official-launcher/confirmation options instead of marking installation complete. Manual confirmation also checks the profile and enabled mod folders. Stop cancels monitoring without killing the official launcher. Setup does not bypass host restrictions.
+
+**Advanced independent installation** opens the existing independent wizard from the Standard main screen. It downloads individual archives and retains all its existing resume/checksum/mirror recovery behavior. Use different folders for Standard and Advanced; mode markers and existing-layout checks prevent mixing. Existing Advanced downloads and installed mods are preserved. Full Windows UI interaction and live official launcher completion remain unverified.
+
+## Advanced: install or resume
 
 1. Extract GammaSetup.exe from the GammaSetup-Windows-x64 workflow artifact. Run it as a normal user on Windows with .NET Framework 4.8. Check [game prerequisites](https://github.com/Grokitach/Stalker_GAMMA/wiki/Installing-GAMMA) first.
 2. Choose a short path on an internal drive. Allow approximately 150 GB for a fresh installation, with extra room for extraction. Browse adds STALKER to a fresh parent. The text field shows the exact destination. New installs default to C:\Games\STALKER.
@@ -31,7 +35,7 @@ Published archive checksums allow partial downloads to resume on another authori
 
 Download recovery architecture was informed by the public `FaithBeam/stalker-gamma-cli` project and HTTP standards; this implementation is independent and does not bundle or link its code.
 
-The step 4 count is now **processed**, with separate installed, already-present and pending counts. Conflicting filenames from distinct source/digest identities use separate local archive names; this prevents accidental cross-source cache reuse but does not establish the correctness of upstream metadata. Published MD5 is checked when provided. A checksum mismatch in an existing archive triggers reacquisition; unverified archives are not authenticated by local hashing alone.
+The Advanced step 4 count is now **checked**, with separate installed, already-present and pending counts. Conflicting filenames from distinct source/digest identities use separate local archive names; this prevents accidental cross-source cache reuse but does not establish the correctness of upstream metadata. Published MD5 is checked when provided. A checksum mismatch in an existing archive triggers reacquisition; unverified archives are not authenticated by local hashing alone.
 
 Once all four core repository overlays finish, a single revision- and root-bound file-presence checkpoint is saved in the cache; retries with all listed files present skip core extraction. Missing files or a changed revision cause core replay. This is not full file-integrity repair. Existing older installations perform one core replay to establish the checkpoint.
 

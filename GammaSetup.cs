@@ -75,10 +75,7 @@ static class Boot
     [STAThread]
     static void Main()
     {
-        Application.EnableVisualStyles();
-        Application.SetCompatibleTextRenderingDefault(false);
-        ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12;
-        Application.Run(new Wizard());
+        Standard.Boot.Run();
     }
 }
 
@@ -116,7 +113,7 @@ class Wizard : Form
         step = LabelAt(this, "", 414, 33, 316, 32, 10, Gold, true);
         step.TextAlign = ContentAlignment.MiddleRight;
         Controls.Add(body);
-        LabelAt(this, "Independent installer  •  Beta", 38, 499, 340, 40, 9, Muted);
+        LabelAt(this, "Advanced independent installer  •  Beta", 38, 499, 340, 40, 9, Muted);
         back = ButtonAt(this, "Close", 386, 496, 112, 46, () =>
         {
             if (stop != null) { stop.Cancel(); back.Enabled = false; }
@@ -464,6 +461,7 @@ class Wizard : Form
     {
         if (stop != null) return;
         root = Install.Validate(path.Text);
+        StandardSetup.RequireIndependentRoot(root);
         string cacheDir = Install.Validate(ActiveCacheDir(root));
         StartPage(2, "INSTALLING", "Setting up G.A.M.M.A.", "Working…");
         next.Enabled = false;
@@ -596,6 +594,7 @@ class Wizard : Form
     {
         if (stop != null) return;
         root = Install.Validate(path.Text);
+        StandardSetup.RequireIndependentRoot(root);
         string cacheDir = Install.Validate(ActiveCacheDir(root));
         StartPage(2, "CHECK", verify ? "Checking installed files" : "Checking sources", "Working…");
         next.Enabled = false;

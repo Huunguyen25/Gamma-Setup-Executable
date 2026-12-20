@@ -342,6 +342,7 @@ sealed class LiveInstaller
         Action<LiveProgressEvent> progress)
     {
         installRoot = Path.GetFullPath(installRoot);
+        StandardSetup.RequireIndependentRoot(installRoot);
         cacheDir = Path.GetFullPath(cacheDir);
         string anomalyDir = Path.Combine(installRoot, "Anomaly");
         string gammaDir = Path.Combine(installRoot, "GAMMA");
@@ -357,6 +358,7 @@ sealed class LiveInstaller
         Directory.CreateDirectory(installRoot);
         using(var installLock = new FileStream(Path.Combine(installRoot,".gamma-install.lock"),FileMode.CreateNew,FileAccess.Write,FileShare.None,1,FileOptions.DeleteOnClose))
         {
+        StandardSetup.MarkIndependentRoot(installRoot);
         var options = new DownloadOptions();
         options.AllowedHosts.UnionWith(new[]{"release-assets.githubusercontent.com","dl.dbolical.com","downloads.moddb.com","media.moddb.com"});
         transfer = new Cache(cacheDir,http,options);

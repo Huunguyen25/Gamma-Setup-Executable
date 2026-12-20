@@ -8,6 +8,15 @@ static class Smoke
     {
         Application.EnableVisualStyles();
         Application.SetCompatibleTextRenderingDefault(false);
+        using(var standard=new Standard.Wizard(false))
+        {
+            standard.Show();
+            var body=standard.Controls.OfType<Panel>().First();
+            if(!body.Controls.OfType<Label>().Any(l=>l.Text=="Standard installation") ||
+               !body.Controls.OfType<Button>().Any(b=>b.Text.StartsWith("Advanced independent installation")))
+                throw new Exception("Standard default or Advanced mode missing.");
+            standard.Close();
+        }
         using (var window = new Wizard())
         {
             window.Show();
