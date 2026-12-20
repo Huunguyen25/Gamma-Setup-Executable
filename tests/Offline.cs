@@ -52,6 +52,7 @@ class Offline
     }
     static void Test()
     {
+        HttpFixtures.Run(root);
         foreach(string name in new[]{"../x","..\\x","/x","C:\\file","\\\\server\\dir","file:ads","AUX.txt","x. ","ok/../x","bin//x"})
             Reject(()=>Guard.Relative(name),name);
         Reject(()=>SevenZip.Inspect(new[]{"Path = link","Attributes = A lrwxrwxrwx","Encrypted = -","Size = 2"},100),"symlink");
