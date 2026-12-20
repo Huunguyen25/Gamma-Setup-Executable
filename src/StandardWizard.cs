@@ -471,8 +471,8 @@ class Wizard : SetupView
         back = ButtonAt(this, "Cancel", 352, 496, 146, 46, () => { if (stop != null) { stop.Cancel(); back.Enabled = false; } else if (page == 1 || page == 2) LocationPage(); else SwitchMode(); });
         next = ButtonAt(this, "Continue", 512, 496, 220, 46, async () => { try { await Advance(); } catch (Exception ex) { Info(ex.Message); } }, true);
 
-        path.TextChanged += (o, e) => LocationChanged();
-        legacy.CheckedChanged += (o,e) => LocationChanged();
+        path.TextChanged += (o, e) => DestinationEdited();
+        legacy.CheckedChanged += (o,e) => DestinationEdited();
         VisibleChanged += (o,e) => { if(Visible && page==0) UpdatePath(true); };
         HandleCreated += (o,e) => { if(Visible && page==0) UpdatePath(); };
         LocationPage();
@@ -558,7 +558,7 @@ class Wizard : SetupView
         return !locked;
     }
     string ResolvePath() => global::Install.ResolveLocation(path.Text,legacy.Checked);
-    void LocationChanged()
+    void DestinationEdited()
     {
         foreach(var p in packs) { p.Selected=null;p.ForceDownload=false; }
         if(page==0) UpdatePath();

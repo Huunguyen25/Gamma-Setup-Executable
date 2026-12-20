@@ -141,8 +141,8 @@ class Wizard : SetupView
             catch (Exception ex) { Log("ERROR: " + ex.Message); Info(ex.Message); }
         }, true);
 
-        path.TextChanged += (o, e) => LocationChanged();
-        legacy.CheckedChanged += (o,e) => LocationChanged();
+        path.TextChanged += (o, e) => DestinationEdited();
+        legacy.CheckedChanged += (o,e) => DestinationEdited();
         VisibleChanged += (o,e) => { if(Visible && page==0) UpdatePath(true); };
         HandleCreated += (o,e) => { if(Visible && page==0) UpdatePath(); };
         LocationPage();
@@ -246,7 +246,7 @@ class Wizard : SetupView
         return false;
     }
     string ResolvePath() => Install.ResolveLocation(path.Text,legacy.Checked);
-    void LocationChanged()
+    void DestinationEdited()
     {
         selectedFiles.Clear();
         if(page==0) UpdatePath();
