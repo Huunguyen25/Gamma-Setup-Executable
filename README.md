@@ -1,20 +1,20 @@
 # GAMMA Setup · independent installer development
 
-**This branch can review sources and check managed files. It cannot install a playable GAMMA build yet.** The offline tests assemble a miniature installation from synthetic files. The wizard will not treat that test as a validated modpack.
+**This branch implements the independent installer backend, maintenance services, and offline verification pipeline, but live one-click installation remains gated until upstream live blockers are validated.** Offline tests exercise synthetic installations and HTTP/archive fixtures; they do not claim a verified playable GAMMA install.
 
-The previous official archive wizard remains on [main](https://github.com/Huunguyen25/Gamma-Setup-Executable/tree/main). The earlier CLI preview is a separate experiment. Neither is invoked by this branch.
+The previous official archive wizard remains on [main](https://github.com/Huunguyen25/Gamma-Setup-Executable/tree/main). Neither the old launcher nor any external CLI is invoked by this branch.
 
-## Run the source review
+## Implemented capabilities (offline-tested)
 
-Use Windows x64 with .NET Framework 4.8. Extract the GammaSetup-source-review artifact from the Windows workflow and open GammaSetup.exe as a normal user. Choose a short local folder such as D:\Games\Zone. Check sources downloads three small text files from a specific upstream commit and rechecks their SHA-256 values. You can select a local Anomaly 1.5.3 archive for a read-only checksum check. No launcher or game runs.
-
-Open the resulting .gamma-cache directory to inspect review-*.json. Each report records archive references, extraction selections, missing checksums, unmatched profile names and revision information. Ready remains false. This is a diagnostic report, never an executable installation plan.
-
-For offline use, place the matching [maker list](https://raw.githubusercontent.com/Grokitach/Stalker_GAMMA/91ad3917ee9d13ddc43e734fc85c4c895206ad21/G.A.M.M.A/modpack_data/modpack_maker_list.txt), [profile list](https://raw.githubusercontent.com/Grokitach/Stalker_GAMMA/91ad3917ee9d13ddc43e734fc85c4c895206ad21/G.A.M.M.A/modpack_data/modlist.txt) and [default user.ltx](https://raw.githubusercontent.com/Grokitach/Stalker_GAMMA/91ad3917ee9d13ddc43e734fc85c4c895206ad21/G.A.M.M.A/modpack_patches/appdata/user.ltx) in the selected folder with their original names. Preserve bytes and line endings. Select Offline. Verified cache entries take precedence. The default file is metadata for review and never overwrites your settings.
+- **Source & catalog layer**: pinned `Stalker_GAMMA` maker/profile parser, archive deduplication keys, `SpecialRepos` descriptors/overlays (including wrapped `Stalker_GAMMA-<sha>/` folders), `ApiCatalog` JSON comparison (pending live schema capture), `ModDbResolver` (challenge detection → manual fallback), and `GitHubResolver` (pinned commit URLs, release assets, rate-limit headers).
+- **Archive security**: native `7zr.exe` extraction for `.7z`, built-in managed `.zip` extraction (`ZipArchive`), optional discovered full `7z.exe` support for RAR/multipart, symlink/reparse/traversal/duplicate/compression-ratio checks, and top-level prefix stripping.
+- **Resilient downloader & cache**: HTTP `Range`/`206` resume with `ETag`/`Last-Modified` and `Content-Range` validation, `416`/changed-validator restarts, authorized-HTTPS redirect checks, exponential backoff + `Retry-After`, concurrency gates, bandwidth throttling, `Standard`/`Minimal` cache modes, and confirmed safe cache pruning.
+- **Config, journal, repair & updates**: `user.ltx` fresh/merge/backup/corrupt-reset handling, MCM/settings backup & restore, portable `ModOrganizer.ini` & `Play (MO2)` gating, persistent `InstallJournal` with crash reconciliation, patch-aware `tools/checksums.md5` integrity classification, targeted repair with rollback, confirmed shader cache cleanup, incremental `UpdateDiff` preserving custom mods, offline bundle export/import, per-volume storage preflight, and redacted diagnostic export.
+- **WinForms GUI**: dark wizard shell with separate cache folder picker, `Standard`/`Minimal` mode toggle, per-volume free/peak space readout, `Verify / Repair`, `Maintenance…` screen, `Export logs`, and `Play (MO2)` (enabled only when a verified receipt and portable MO2 layout exist).
 
 ## Build and test
 
-Use the x64 .NET SDK 10.0.100 and Windows .NET Framework 4.8. From PowerShell in this repository run
+CI pins x64 .NET SDK `10.0.100` (local builds fall back to any installed SDK with a warning). Target remains Windows .NET Framework 4.8 WinForms.
 
 ```powershell
 ./Build.ps1
@@ -22,10 +22,12 @@ Use the x64 .NET SDK 10.0.100 and Windows .NET Framework 4.8. From PowerShell in
 ./Offline.exe "$PWD\7zr.exe"
 ```
 
-The SDK supplies Roslyn. The target remains .NET Framework 4.8 WinForms so the UI can evolve separately from a runtime migration. The application is unsigned and framework-dependent. The test runner needs the repository's 7zr.exe. Tests use dummy files and fake HTTP, with no game downloads or administrator privileges.
+## Remaining live blockers
 
-## Existing installations
+- Capture and validate the live GAMMA API schema (`stalker-gamma.com/api/client/v1/mods/list`).
+- Resolve 465 mod records lacking published digests and 15 unmatched MO2 profile folder names.
+- Confirm layouts/LFS behavior and pin commits for `gamma_setup`, `gamma_large_files_v2`, and `teivaz_anomaly_gunslinger`.
+- Pin the official Mod Organizer 2 v2.5.2 release archive SHA-256.
+- Run an authorized clean Windows full install, DX11 MO2 launch, and main-menu play test.
 
-There is no in-place migration. Use a fresh folder. Verify installation reads schema 1 install.json records generated by the development pipeline only. It cannot import older installations or prove playability. Back up saves, settings, MO2 profiles and custom mods separately.
-
-See [implementation status and validation checklist](docs/independent.md) for limitations, recovery and upstream provenance.
+See [docs/independent.md](docs/independent.md) for module details, verified checks, blockers, and third-party inventory.

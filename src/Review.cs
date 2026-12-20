@@ -8,39 +8,83 @@ using System.Web.Script.Serialization;
 
 static class Review
 {
-    public static async Task<string> Run(string folder,string local,bool offline,CancellationToken token,Action<string> report)
+    public static async Task<string> Run(string folder, string local, bool offline, CancellationToken token, Action<string> report)
     {
-        string cacheDirectory=Path.Combine(folder,".gamma-cache");
-        using(var client=offline?null:new HttpClient(new HttpClientHandler {AllowAutoRedirect=false}))
+        return await Run(folder, Path.Combine(folder, ".gamma-cache"), CacheMode.Standard, local, offline, token, report);
+    }
+
+    public static async Task<string> Run(
+        string folder,
+        string cacheDirectory,
+        CacheMode cacheMode,
+        string local,
+        bool offline,
+        CancellationToken token,
+        Action<string> report)
+    {
+        Directory.CreateDirectory(cacheDirectory);
+        using (var client = offline ? null : new HttpClient(new HttpClientHandler { AllowAutoRedirect = false }))
         {
-            var cache=new Cache(cacheDirectory,client);
-            using(var gate=new FileStream(Path.Combine(cacheDirectory,"review.lock"),FileMode.CreateNew,FileAccess.Write,FileShare.None,1,FileOptions.DeleteOnClose))
+            var cache = new Cache(cacheDirectory, client);
+            using (var gate = new FileStream(Path.Combine(cacheDirectory, "review.lock"), FileMode.CreateNew, FileAccess.Write, FileShare.None, 1, FileOptions.DeleteOnClose))
             {
-                if(local!=null)
+                if (local != null)
                 {
                     report("Checking SHA-256 of Anomaly 1.5.3…");
-                    Guard.Require(Guard.Digest(local,token)==Catalog.BaseHash,"Anomaly SHA-256 mismatch. Original file preserved.");
+                    Guard.Require(Guard.Digest(local, token) == Catalog.BaseHash, "Anomaly SHA-256 mismatch. Original file preserved.");
                 }
-                foreach(var entry in Catalog.Hashes)
+                foreach (var entry in Catalog.Hashes)
                 {
-                    report("Checking "+entry.Key);
-                    var manual=Path.Combine(folder,Path.GetFileName(entry.Key));
-                    await cache.Get(entry.Value,File.Exists(manual)?manual:null,Catalog.Raw+entry.Key,2000000,token);
+                    report("Checking " + entry.Key);
+                    var manual = Path.Combine(folder, Path.GetFileName(entry.Key));
+                    await cache.Get(entry.Value, File.Exists(manual) ? manual : null, Catalog.Raw + entry.Key, 2000000, token);
                 }
-                var records=Catalog.Parse(File.ReadAllText(Path.Combine(cacheDirectory,Catalog.Hashes[Catalog.Maker])));
-                var names=Catalog.Profile(File.ReadAllText(Path.Combine(cacheDirectory,Catalog.Hashes[Catalog.Order])));
-                var conflicts=records.Where(m=>!names.Contains(m.Folder)).Select(m=>m.Folder).ToArray();
-                int missing=records.Count(m=>m.Md5==null);
-                var result=new {Schema=1,Ready=false,Repository=Catalog.Raw,Revision=Catalog.Revision,
-                    Files=Catalog.Hashes,AnomalySha256=Catalog.BaseHash,AnomalyChecked=local!=null,
-                    Mods=records,Profile=names,Unmatched=conflicts,WithoutPublishedDigest=missing};
-                var target=Path.Combine(cacheDirectory,"review-"+Guid.NewGuid().ToString("N")+".json");
+                var records = Catalog.Parse(File.ReadAllText(Path.Combine(cacheDirectory, Catalog.Hashes[Catalog.Maker])));
+                var names = Catalog.Profile(File.ReadAllText(Path.Combine(cacheDirectory, Catalog.Hashes[Catalog.Order])));
+                var profileMatch = Catalog.MatchProfile(records, names);
+                var deduped = Catalog.GroupByDownload(records);
+                var readiness = ManifestResolver.EvaluateLiveReadiness(records, names, ApiCatalog.LiveSchemaValidated, false);
+                var storage = StoragePreflight.Evaluate(
+                    folder,
+                    cacheDirectory,
+                    cacheMode,
+                    StoragePreflight.EstimatedAnomalyDownloadBytes,
+                    StoragePreflight.EstimatedAnomalyExpandedBytes,
+                    StoragePreflight.EstimatedGammaModsDownloadBytes,
+                    StoragePreflight.EstimatedGammaModsExpandedBytes,
+                    StoragePreflight.EstimatedPeakStagingBufferBytes);
+
+                int missing = records.Count(m => m.Md5 == null);
+                var result = new
+                {
+                    Schema = 2,
+                    Ready = readiness.CanRunLiveInstall,
+                    Repository = Catalog.Raw,
+                    Revision = Catalog.Revision,
+                    Files = Catalog.Hashes,
+                    SpecialRepos = SpecialRepos.All.Select(r => new { r.Id, r.CommitSha, r.DestinationTarget, r.Validated, r.Notes }),
+                    AnomalySha256 = Catalog.BaseHash,
+                    AnomalyChecked = local != null,
+                    Mods = records,
+                    UniqueDownloads = deduped.Count,
+                    Profile = names,
+                    Unmatched = profileMatch.UnmatchedMakerFolders,
+                    UnmatchedProfileEntries = profileMatch.UnmatchedProfileEntries,
+                    WithoutPublishedDigest = missing,
+                    LiveBlockers = readiness.Blockers,
+                    StoragePassed = storage.Passed,
+                    StorageErrors = storage.Errors
+                };
+                var target = Path.Combine(cacheDirectory, "review-" + Guid.NewGuid().ToString("N") + ".json");
                 token.ThrowIfCancellationRequested();
-                File.WriteAllText(target+".part",new JavaScriptSerializer().Serialize(result));
-                File.Move(target+".part",target);
-                return records.Count+" mods   /   "+names.Length+" profile entries   /   "+conflicts.Length+" unmatched names\r\n"+
-                    missing+" records lack a digest. The MO2 and supporting repositories still need validation.\r\n"+
-                    (local==null?"Anomaly archive not selected.":"Anomaly SHA-256 verified.")+"\r\nReport saved in .gamma-cache. No game files installed.";
+                File.WriteAllText(target + ".part", new JavaScriptSerializer { MaxJsonLength = 16000000 }.Serialize(result));
+                File.Move(target + ".part", target);
+                return records.Count + " mods (" + deduped.Count + " unique downloads)   /   " + names.Length + " profile entries   /   " +
+                    profileMatch.UnmatchedMakerFolders.Count + " unmatched names\r\n" +
+                    missing + " records lack a digest. " + readiness.Blockers.Count + " live install blockers remain.\r\n" +
+                    "Storage (" + cacheMode + "): " + (storage.Passed ? "OK" : String.Join("; ", storage.Errors.Take(1))) + "\r\n" +
+                    (local == null ? "Anomaly archive not selected." : "Anomaly SHA-256 verified.") +
+                    "\r\nReport saved in cache. No game files installed.";
             }
         }
     }
