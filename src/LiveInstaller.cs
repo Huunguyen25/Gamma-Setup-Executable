@@ -143,7 +143,11 @@ sealed class LiveInstaller
                 var previous = existing > 0 ? new PartialMeta { ETag = saved[1] } : null;
                 using (var resp = await transfer.SendWithRedirectsAndRetries(url, existing, previous, timeout.Token).ConfigureAwait(false))
                 {
-                    var range = resp.Content.Headers.ContentRange;
+                    // Check status before reading content headers; error responses may have no body.
+                    if (resp.StatusCode != HttpStatusCode.OK && resp.StatusCode != HttpStatusCode.PartialContent &&
+                        !(existing > 0 && resp.StatusCode == HttpStatusCode.RequestedRangeNotSatisfiable))
+                        throw new SourceHttpException((int)resp.StatusCode,label);
+                    var range = resp.Content == null ? null : resp.Content.Headers.ContentRange;
                     var etag = resp.Headers.ETag;
                     bool resumed = resp.StatusCode == HttpStatusCode.PartialContent && existing > 0;
                     if (existing > 0 && (resp.StatusCode == HttpStatusCode.RequestedRangeNotSatisfiable ||
@@ -156,6 +160,7 @@ sealed class LiveInstaller
                         return;
                     }
                     if (!resumed && resp.StatusCode != HttpStatusCode.OK) throw new SourceHttpException((int)resp.StatusCode,label);
+                    Guard.Require(resp.Content!=null,"Server returned no archive body for "+label);
                     long total = resumed ? range.Length.Value : (resp.Content.Headers.ContentLength ?? -1);
                     if (expectedSize > 0 && total >= 0) Guard.Require(expectedSize == total,"Unexpected file size for "+label);
                     if (!resumed)
