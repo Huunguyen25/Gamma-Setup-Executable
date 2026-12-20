@@ -1,5 +1,6 @@
 using System;
 using System.IO;
+using System.IO.Compression;
 using System.Linq;
 using System.Threading;
 using System.Collections.Generic;
@@ -9,7 +10,9 @@ static class LiveSupport
 {
     public static string ChooseRoot(string selected)
     {
-        string dir = Path.GetFullPath(selected).TrimEnd(Path.DirectorySeparatorChar);
+        string full=Path.GetFullPath(selected);
+        if(full==Path.GetPathRoot(full)) return Path.Combine(full,"STALKER");
+        string dir = full.TrimEnd(Path.DirectorySeparatorChar);
         if (String.Equals(Path.GetFileName(dir), "STALKER", StringComparison.OrdinalIgnoreCase) ||
             Directory.Exists(Path.Combine(dir, ".gamma-cache")) ||
             Directory.Exists(Path.Combine(dir, "Anomaly")) || Directory.Exists(Path.Combine(dir, "GAMMA")) ||
@@ -101,9 +104,48 @@ static class LiveSupport
             byte[] b=new byte[8];
             if(input.Read(b,0,b.Length)<8) return false;
             var prefix=BitConverter.ToString(b);
-            return prefix.StartsWith("50-4B-03-04") || prefix.StartsWith("37-7A-BC-AF-27-1C") ||
+            if(prefix.StartsWith("50-4B-03-04"))
+            {
+                try
+                {
+                    input.Position=0;
+                    using(var zip=new ZipArchive(input,ZipArchiveMode.Read,true)) return zip.Entries.Count>0;
+                }
+                catch(InvalidDataException) { return false; }
+            }
+            return prefix.StartsWith("37-7A-BC-AF-27-1C") ||
                 prefix.StartsWith("52-61-72-21-1A-07");
         }
+    }
+
+    public static void PublishDownload(string part,string target)
+    {
+        if(File.Exists(target))
+        {
+            Guard.Plain(target);
+            var previous=Path.Combine(Path.GetDirectoryName(target),"previous-"+Guid.NewGuid().ToString("N"));
+            File.Replace(part,target,previous);
+        }
+        else File.Move(part,target);
+    }
+
+    public static string[] MissingEnabled(string profile,string mods)
+    {
+        return profile.Split('\n').Select(l=>l.TrimEnd()).Where(l=>l.StartsWith("+") && !l.EndsWith("_separator"))
+            .Select(l=>l.Substring(1)).Where(n=>{
+                var dir=Guard.Child(mods,n);
+                return !Directory.Exists(dir) || !SevenZip.Files(dir).Any(f=>!Path.GetFileName(f).Equals("meta.ini",StringComparison.OrdinalIgnoreCase));
+            }).ToArray();
+    }
+
+    public static string VerifyLayout(string root)
+    {
+        string reason;
+        if(!Mo2Launcher.CanLaunch(root,out reason)) return reason+" Resume setup to continue.";
+        var gamma=Path.Combine(root,"GAMMA");
+        var names=MissingEnabled(File.ReadAllText(Path.Combine(gamma,"profiles","G.A.M.M.A","modlist.txt")),Path.Combine(gamma,"mods"));
+        if(names.Length>0) return names.Length+" enabled mods have no content. First missing mod: "+names[0];
+        return "DX11, portable MO2 and enabled mod folders are present. This checks the layout only, not every file checksum.";
     }
 
     public static string Tool(string folder)

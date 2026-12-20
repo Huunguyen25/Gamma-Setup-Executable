@@ -47,6 +47,7 @@ sealed class LiveInstaller
     readonly string sevenZrPath;
     readonly HttpClient http;
     Cache transfer;
+    public readonly Dictionary<string,string> SelectedFiles = new Dictionary<string,string>(StringComparer.OrdinalIgnoreCase);
     readonly HashSet<string> allowedHosts = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
     {
         "stalker-gamma.com",
@@ -95,6 +96,12 @@ sealed class LiveInstaller
             if (File.Exists(path)) return path;
         }
         return null;
+    }
+
+    static string ArchiveName(Mod mod)
+    {
+        if(!String.IsNullOrEmpty(mod.Archive)) return Guard.Relative(Path.GetFileName(mod.Archive));
+        return "mod-"+mod.Number+(mod.Source.EndsWith(".7z",StringComparison.OrdinalIgnoreCase)?".7z":".zip");
     }
 
     async Task DownloadToFileAsync(
@@ -189,8 +196,7 @@ sealed class LiveInstaller
         }
         Guard.Require(LiveSupport.HasPayload(part),"Expected an archive for "+label+". The host may require a browser download.");
         if (File.Exists(validator)) File.Delete(validator);
-        if (File.Exists(destPath)) File.Delete(destPath);
-        File.Move(part, destPath);
+        LiveSupport.PublishDownload(part,destPath);
     }
 
     async Task<string> FetchStringAsync(string url, CancellationToken token)
@@ -220,6 +226,11 @@ sealed class LiveInstaller
             if (rel.Replace('\\','/').Equals("appdata/user.ltx",StringComparison.OrdinalIgnoreCase)) continue;
             string target = Guard.Child(dest, rel);
             Directory.CreateDirectory(Path.GetDirectoryName(target));
+            if (File.Exists(target))
+            {
+                Guard.Plain(target);
+                if (rel.Replace('\\','/').StartsWith("appdata/", StringComparison.OrdinalIgnoreCase)) continue;
+            }
             File.Copy(file, target, overwrite);
         }
     }
@@ -278,6 +289,9 @@ sealed class LiveInstaller
         string modsDir = Path.Combine(gammaDir, "mods");
         string dlDir = Path.Combine(cacheDir, "downloads");
         string workDir = Path.Combine(cacheDir, "work");
+        Guard.Require(!File.Exists(Path.Combine(installRoot,"install.json")) && !LiveSupport.Complete(installRoot),
+            "An installation is already registered here. Open MO2 or choose another location.");
+        Guard.Require(!Guard.IsInside(installRoot,cacheDir),"The game folder cannot be inside the cache.");
         Guard.Require(!Guard.PathsOverlap(cacheDir,anomalyDir) && !Guard.PathsOverlap(cacheDir,gammaDir),"Choose a cache separate from both game folders.");
         foreach(var dir in new[]{cacheDir,dlDir,workDir,anomalyDir,gammaDir,modsDir})
             if(Directory.Exists(dir)) Guard.Plain(dir);
@@ -427,7 +441,7 @@ sealed class LiveInstaller
         }
 
         var manualQueue = new ConcurrentBag<ManualDownloadItem>();
-        var downloadCache = new ConcurrentDictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        var downloadCache = new ConcurrentDictionary<string, string>(StringComparer.Ordinal);
         int done = 0;
         int installedCount = 0;
         int skippedCount = 0;
@@ -451,8 +465,7 @@ sealed class LiveInstaller
                         return;
                     }
 
-                    string rawName = !String.IsNullOrEmpty(mod.Archive) ? mod.Archive : ("mod-" + mod.Number + (mod.Source.EndsWith(".7z", StringComparison.OrdinalIgnoreCase) ? ".7z" : ".zip"));
-                    string fileName = Guard.Relative(Path.GetFileName(rawName));
+                    string fileName = ArchiveName(mod);
                     string localArchive = Path.Combine(dlDir, fileName);
 
                     var sourceLock=locks.GetOrAdd(mod.Source,key=>new SemaphoreSlim(1,1));
@@ -461,11 +474,17 @@ sealed class LiveInstaller
                     {
                     if (!downloadCache.TryGetValue(mod.Source, out _))
                     {
+                        string selected;
+                        if(SelectedFiles.TryGetValue(fileName,out selected))
+                        {
+                            Guard.Require(LiveSupport.HasPayload(selected),"Selected file is not a readable archive.");
+                            localArchive=selected;
+                        }
                         if (!LiveSupport.HasPayload(localArchive) && !String.IsNullOrEmpty(mod.Md5))
                         {
                             string manual=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),"Downloads",fileName);
                             if(LiveSupport.HasPayload(manual) && Guard.Md5Digest(manual,token).Equals(mod.Md5,StringComparison.OrdinalIgnoreCase))
-                                File.Copy(manual,localArchive,true);
+                                localArchive=manual;
                         }
                         if (!LiveSupport.HasPayload(localArchive))
                         {
@@ -505,18 +524,14 @@ sealed class LiveInstaller
                                 return;
                             }
                         }
-                        if (!String.IsNullOrEmpty(mod.Md5) && !Guard.Md5Digest(localArchive, token).Equals(mod.Md5, StringComparison.OrdinalIgnoreCase))
-                        {
-                            try { File.Delete(localArchive); } catch { }
-                            manualQueue.Add(new ManualDownloadItem { Name = mod.Name, FileName = fileName, Url = mod.Page ?? mod.Source, Reason = "Checksum mismatch." });
-                            return;
-                        }
                         downloadCache[mod.Source] = localArchive;
                     }
 
                     }
                     finally { sourceLock.Release(); }
                     string archiveToUse = downloadCache[mod.Source];
+                    if(!String.IsNullOrEmpty(mod.Md5))
+                        Guard.Require(Guard.Md5Digest(archiveToUse,token).Equals(mod.Md5,StringComparison.OrdinalIgnoreCase),"Checksum mismatch: "+fileName);
                     var kind = SevenZip.DetectKind(archiveToUse);
                     if (kind == ArchiveKind.Rar && !extractor.HasFullExtractor)
                     {
@@ -555,7 +570,7 @@ sealed class LiveInstaller
                 }
                 catch (Exception ex) when (!token.IsCancellationRequested && (ex is InvalidDataException || ex is IOException || ex is OperationCanceledException))
                 {
-                    manualQueue.Add(new ManualDownloadItem { Name=mod.Name, FileName=mod.Archive ?? ("mod-"+mod.Number+".zip"), Url=mod.Page??mod.Source, Reason=ex.Message });
+                    manualQueue.Add(new ManualDownloadItem { Name=mod.Name, FileName=ArchiveName(mod), Url=mod.Page??mod.Source, Reason=ex.Message });
                 }
                 finally
                 {
@@ -586,8 +601,7 @@ sealed class LiveInstaller
             outcome.Summary=manualQueue.Count+" items need attention. Save each archive under its listed filename in the downloads folder, then retry.";
             return outcome;
         }
-        var missing=modlistTxt.Split('\n').Select(l=>l.TrimEnd()).Where(l=>l.StartsWith("+") && !l.EndsWith("_separator"))
-            .Select(l=>l.Substring(1)).Where(n=>!Directory.Exists(Guard.Child(modsDir,n))).ToArray();
+        var missing=LiveSupport.MissingEnabled(modlistTxt,modsDir);
         if(missing.Length!=0)
         {
             Guard.AtomicWriteAllText(Path.Combine(cacheDir,"missing-mods.txt"),String.Join(Environment.NewLine,missing));
@@ -608,11 +622,20 @@ sealed class LiveInstaller
             if (name.EndsWith("_separator", StringComparison.OrdinalIgnoreCase))
                 Directory.CreateDirectory(Guard.Child(modsDir, name));
         }
-        File.WriteAllText(Path.Combine(profileDir, "modlist.txt"), modlistTxt);
-        File.WriteAllText(Path.Combine(profileDir, "settings.txt"), "[General]\r\nLocalSaves=false\r\nLocalSettings=true\r\nAutomaticArchiveInvalidation=false\r\n");
+        string profileFile=Path.Combine(profileDir,"modlist.txt");
+        if (File.Exists(profileFile) && File.ReadAllText(profileFile)!=modlistTxt)
+            throw new IOException("A customized MO2 profile already exists. It has been preserved. Use a fresh folder for a new installation.");
+        if(!File.Exists(profileFile)) Guard.AtomicWriteAllText(profileFile,modlistTxt);
+        if (!File.Exists(Path.Combine(profileDir,"settings.txt"))) File.WriteAllText(Path.Combine(profileDir, "settings.txt"), "[General]\r\nLocalSaves=false\r\nLocalSettings=true\r\nAutomaticArchiveInvalidation=false\r\n");
         File.WriteAllText(Path.Combine(gammaDir, "portable.txt"), "");
         string bin = anomalyDir.Replace('\\', '/') + "/bin";
-        File.WriteAllLines(Path.Combine(gammaDir, "ModOrganizer.ini"), new[]
+        string ini=Path.Combine(gammaDir,"ModOrganizer.ini");
+        if(File.Exists(ini))
+        {
+            var backup=Directory.CreateDirectory(Path.Combine(cacheDir,"backups")).FullName;
+            File.Copy(ini,Path.Combine(backup,"ModOrganizer-"+Guid.NewGuid().ToString("N")+".ini"));
+        }
+        File.WriteAllLines(ini, new[]
         {
             "[General]", "gameName=STALKER Anomaly", "gamePath=" + Profile.GamePath(anomalyDir),
             "selected_profile=@ByteArray(G.A.M.M.A)", "first_start=false", "version=" + Catalog.Mo2Version,

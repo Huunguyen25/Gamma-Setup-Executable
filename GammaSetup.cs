@@ -91,11 +91,12 @@ class Wizard : Form
     readonly Label step;
     readonly List<string> recentLogs = new List<string>();
     string root, customCacheDir, archive;
+    readonly Dictionary<string,string> selectedFiles=new Dictionary<string,string>(StringComparer.OrdinalIgnoreCase);
     int page; // 0=Home, 1=Results, 2=Progress, 3=Maintenance
     bool showAdvanced;
     CacheMode cacheMode = CacheMode.Standard;
     CancellationTokenSource stop;
-    readonly CheckBox offline = new CheckBox { Text = "Offline mode (cached/local only)", ForeColor = Color.White };
+    readonly CheckBox offline = new CheckBox { Text = "Offline source check only", ForeColor = Color.White };
 
     public Wizard()
     {
@@ -128,7 +129,7 @@ class Wizard : Form
             catch (Exception ex) { Log("ERROR: " + ex.Message); Info(ex.Message); }
         }, true);
 
-        path.TextChanged += (o, e) => UpdatePath();
+        path.TextChanged += (o, e) => { selectedFiles.Clear(); UpdatePath(); };
         FormClosing += (o, e) => { if (stop != null) { e.Cancel = true; stop.Cancel(); } };
         LocationPage();
     }
@@ -508,6 +509,7 @@ class Wizard : Form
                 try
                 {
                     var installer = new LiveInstaller(LiveSupport.Tool(tools.FullName));
+                    foreach(var item in selectedFiles) installer.SelectedFiles[item.Key]=item.Value;
                     return await installer.RunAsync(root, cacheDir, archive, cacheMode, token, progress.Report);
                 }
                 finally { try { tools.Delete(true); } catch(IOException) {} catch(UnauthorizedAccessException) {} }
@@ -524,19 +526,39 @@ class Wizard : Form
             else
             {
                 StartPage(1, "PAUSED", "Setup needs attention", "Try again");
-                string firstUrl = outcome.ManualDownloads.Count > 0 ? outcome.ManualDownloads[0].Url : null;
-                string previewItems = String.Join("\r\n", outcome.ManualDownloads.Take(2).Select(m => "• " + m.FileName + "  —  " + m.Reason));
-                LabelAt(body, outcome.Summary + (previewItems.Length > 0 ? "\r\n\r\n" + previewItems : "") +
-                    (outcome.ManualDownloads.Count > 2 ? "\r\n…and " + (outcome.ManualDownloads.Count - 2) + " more." : "") +
-                    (outcome.MissingFullSevenZip ? "\r\n\r\nInstall 7-Zip (7-zip.org) to extract .rar mods automatically." : ""),
-                    3, 56, 685, 210, 10, Color.White);
-                Uri direct;
-                if (Uri.TryCreate(firstUrl,UriKind.Absolute,out direct) && direct.Scheme=="https" && (direct.Host=="github.com" || direct.Host=="www.moddb.com"))
-                    ButtonAt(body, "Open download page", 4, 288, 200, 42, () => Process.Start(new ProcessStartInfo(firstUrl) { UseShellExecute = true }), true);
+                if(outcome.ManualCount==0)
+                    LabelAt(body,outcome.Summary,3,65,680,190,11,Color.White);
+                else
+                {
+                    LabelAt(body,"Select an item, open its source and choose the downloaded archive. Then try again.",3,53,684,48,10,Muted);
+                    var items=Put(body,new ComboBox { DropDownStyle=ComboBoxStyle.DropDownList },3,104,685,32);
+                    var reason=LabelAt(body,"",3,151,683,80,10,Color.White);
+                    foreach(var item in outcome.ManualDownloads) items.Items.Add(item.Name+"   •   "+item.FileName);
+                    Func<ManualDownloadItem> current=()=>outcome.ManualDownloads[items.SelectedIndex];
+                    items.SelectedIndexChanged+=(o,e)=>{ if(items.SelectedIndex>=0) reason.Text=current().Reason; };
+                    items.SelectedIndex=0;
+                    ButtonAt(body,"Open source",4,236,170,40,()=>{
+                        Uri direct;
+                        if(Uri.TryCreate(current().Url,UriKind.Absolute,out direct) && direct.Scheme=="https" &&
+                            (direct.Host=="github.com" || direct.Host=="www.moddb.com" || direct.Host=="moddb.com"))
+                            Process.Start(new ProcessStartInfo(direct.AbsoluteUri){UseShellExecute=true});
+                        else Info("No supported source link is available for this item.");
+                    });
+                    ButtonAt(body,"Choose archive…",184,236,185,40,()=>{
+                        var item=current();
+                        using(var dialog=new OpenFileDialog {Title=item.Name,Filter="Mod archives|*.7z;*.rar;*.zip|All files|*.*"})
+                        {
+                            if(dialog.ShowDialog(this)!=DialogResult.OK) return;
+                            if(item.FileName==Catalog.BaseName) archive=dialog.FileName;
+                            else selectedFiles[item.FileName]=dialog.FileName;
+                            reason.Text="Selected "+dialog.SafeFileName+". Setup will check it on retry.";
+                        }
+                    },true);
+                }
                 string folder=Path.Combine(cacheDir,"downloads");
-                ButtonAt(body,"Downloads",216,288,138,42,()=>Process.Start(new ProcessStartInfo(folder){UseShellExecute=true}));
+                ButtonAt(body,"Downloads",4,288,170,42,()=>Process.Start(new ProcessStartInfo(folder){UseShellExecute=true}));
                 string list=Path.Combine(cacheDir,outcome.ManualCount>0?"pending-downloads.txt":"missing-mods.txt");
-                if(File.Exists(list)) ButtonAt(body,"Full list",366,288,120,42,()=>Process.Start(new ProcessStartInfo(list){UseShellExecute=true}));
+                if(File.Exists(list)) ButtonAt(body,"Full list",184,288,185,42,()=>Process.Start(new ProcessStartInfo(list){UseShellExecute=true}));
                 if(outcome.MissingFullSevenZip) ButtonAt(body,"Get 7-Zip",500,288,144,42,()=>Process.Start(new ProcessStartInfo("https://www.7-zip.org/"){UseShellExecute=true}));
             }
         }
@@ -579,7 +601,7 @@ class Wizard : Form
                         if (hasAnomaly && (!hasMo2 || !LiveSupport.Complete(root)))
                             throw new Exception("Anomaly 1.5.3 is extracted, but G.A.M.M.A. setup hasn't finished yet.\r\nClick 'Install G.A.M.M.A.' to continue.");
                         if (hasAnomaly && hasMo2)
-                            return "Found Anomaly 1.5.3 and Mod Organizer 2 in " + root + ".\r\n(Live installs don't have a checksum receipt yet, so files were left untouched.)";
+                            return LiveSupport.VerifyLayout(root);
                         throw new Exception("Nothing is installed in " + root + " yet. Click 'Install G.A.M.M.A.' first.");
                     }
                     var report = InstallJob.VerifyDetailed(root, token);

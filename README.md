@@ -1,20 +1,29 @@
-# GAMMA Setup · independent installer development
+# GAMMA Setup • independent Windows installer
 
-**This branch implements the independent installer backend, maintenance services, and offline verification pipeline, but live one-click installation remains gated until upstream live blockers are validated.** Offline tests exercise synthetic installations and HTTP/archive fixtures; they do not claim a verified playable GAMMA install.
+Experimental Windows x64 build. The live wizard downloads Anomaly, Mod Organizer 2, GAMMA repositories and individual mods. No RC3 bootstrap archive, separate GAMMA launcher or third-party installer CLI is required. A complete game installation and launch remain unverified.
 
-The previous official archive wizard remains on [main](https://github.com/Huunguyen25/Gamma-Setup-Executable/tree/main). Neither the old launcher nor any external CLI is invoked by this branch.
+## Install or resume
 
-## Implemented capabilities (offline-tested)
+1. Extract GammaSetup.exe from the GammaSetup-Windows-x64 workflow artifact. Run it as a normal user on Windows with .NET Framework 4.8. Check [game prerequisites](https://github.com/Grokitach/Stalker_GAMMA/wiki/Installing-GAMMA) first.
+2. Choose a short path on an internal drive. Allow approximately 150 GB for a fresh installation, with extra room for extraction. Browse adds STALKER to a fresh parent. The text field shows the exact destination. New installs default to C:\Games\STALKER.
+3. For an interrupted setup select the **original folder containing Anomaly and GAMMA**, for example C:\Games. Keep the original cache selected. Choose Resume setup. Do not move or delete the three folders or run two installers against the same location.
+4. If a host requires a browser, choose the affected item, click Open source, download the archive, then Choose archive and Try again. Select all needed items before retrying. Selected paths are held for this session. The cache downloads folder also accepts files under their requested names. ZIP and 7z work out of the box. RAR and multipart archives need a full [7-Zip](https://7-zip.org/) installation.
+5. Once setup finishes, open MO2 and run Anomaly (DX11). Check your MO2 profile before starting a game. Back up existing saves, settings and custom mods before trying experimental builds.
 
-- **Source & catalog layer**: pinned `Stalker_GAMMA` maker/profile parser, archive deduplication keys, `SpecialRepos` descriptors/overlays (including wrapped `Stalker_GAMMA-<sha>/` folders), `ApiCatalog` JSON comparison (pending live schema capture), `ModDbResolver` (challenge detection → manual fallback), and `GitHubResolver` (pinned commit URLs, release assets, rate-limit headers).
-- **Archive security**: native `7zr.exe` extraction for `.7z`, built-in managed `.zip` extraction (`ZipArchive`), optional discovered full `7z.exe` support for RAR/multipart, symlink/reparse/traversal/duplicate/compression-ratio checks, and top-level prefix stripping.
-- **Resilient downloader & cache**: HTTP `Range`/`206` resume with `ETag`/`Last-Modified` and `Content-Range` validation, `416`/changed-validator restarts, authorized-HTTPS redirect checks, exponential backoff + `Retry-After`, concurrency gates, bandwidth throttling, `Standard`/`Minimal` cache modes, and confirmed safe cache pruning.
-- **Config, journal, repair & updates**: `user.ltx` fresh/merge/backup/corrupt-reset handling, MCM/settings backup & restore, portable `ModOrganizer.ini` & `Play (MO2)` gating, persistent `InstallJournal` with crash reconciliation, patch-aware `tools/checksums.md5` integrity classification, targeted repair with rollback, confirmed shader cache cleanup, incremental `UpdateDiff` preserving custom mods, offline bundle export/import, per-volume storage preflight, and redacted diagnostic export.
-- **WinForms GUI**: dark wizard shell with separate cache folder picker, `Standard`/`Minimal` mode toggle, per-volume free/peak space readout, `Verify / Repair`, `Maintenance…` screen, `Export logs`, and `Play (MO2)` (enabled only when a verified receipt and portable MO2 layout exist).
+## Where files go
+
+- Anomaly contains the game, patches, appdata and saves.
+- GAMMA contains MO2, its portable profile and mods.
+- .gamma-cache contains downloaded archives, verified metadata, temporary work, backups and diagnostics. Keep it for retries. Setup can re-extract downloaded repositories without downloading them again. The cache is separate from your game saves.
+- install-live.json records completed live setup. The older install.json belongs to the receipt-based pipeline. Live Verify checks the executable, portable layout and enabled mod folders. It does not provide full checksum-based repair.
+
+## Troubleshooting
+
+For a step 3 path error on the old build, run the updated executable against the same root. It removes the GitHub revision wrapper before checking Windows path length. The final game paths must still fit Windows and MO2 limits. A corrupted repository ZIP is replaced after successful download, with the previous copy kept alongside it. Check pending-downloads.txt or missing-mods.txt in the cache when setup pauses. The Offline option applies to source review only.
 
 ## Build and test
 
-CI pins x64 .NET SDK `10.0.100` (local builds fall back to any installed SDK with a warning). Target remains Windows .NET Framework 4.8 WinForms.
+CI pins SDK 10.0.100. The runtime target is .NET Framework 4.8. Run these commands from PowerShell in the repository root.
 
 ```powershell
 ./Build.ps1
@@ -22,12 +31,10 @@ CI pins x64 .NET SDK `10.0.100` (local builds fall back to any installed SDK wit
 ./Offline.exe "$PWD\7zr.exe"
 ```
 
-## Remaining live blockers
+The executable embeds the checksum-checked reduced 7zr extractor. The test suite uses dummy game data and HTTP fixtures, including the live wizard pipeline from a partial step 3 install. No modpack or game content is bundled.
 
-- Pin the official Mod Organizer 2 `v2.5.2` archive SHA-256 (`Mod.Organizer-2.5.2.7z`, `149,660,212` B; GitHub API publishes no digest).
-- Resolve the 24 GitHub mod records lacking published MD5 digests in the live TSV API feed (`459/483` now have MD5 + archive name).
-- Decide on `.rar` extraction support on clean Windows installs (`46` of `459` named archives are `.rar`; `279` `.zip`, `133` `.7z`, `0` multipart).
-- Finalize overlay/target mappings for `gamma_setup` (`modpack_addons` + `modpack_patches`), `gamma_large_files_v2`, `teivaz_anomaly_gunslinger`, and the remaining unmatched profile entries.
-- Run an authorized clean Windows full install, DX11 MO2 launch, and main-menu play test.
+## Known limits
 
-See [docs/independent.md](docs/independent.md) for module details, verified checks, blockers, and third-party inventory.
+- The MO2 archive size is checked but no trusted upstream SHA-256 is pinned. Some mod sources also lack a published digest. A locally computed hash cannot establish authenticity.
+- The pinned profile and maker list control ordering. Only matching API records enrich archive metadata. Hosts can change, throttle, or require manual interaction. Unresolved enabled mod folders prevent completion.
+- The four core repositories and overlay order, special mod variants, real RAR archives, MO2 first launch and the game main menu still require authorized live validation. Maintenance functions for receipt-based installs are not all integrated with the live wizard.

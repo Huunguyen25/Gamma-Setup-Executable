@@ -70,8 +70,13 @@ sealed class LiveFlowTests : HttpMessageHandler
     void Test(string root,string tool)
     {
         Check(LiveSupport.ChooseRoot(root)==Path.Combine(root,"STALKER"),"single parent for a new installation");
+        var toolDir=Directory.CreateDirectory(Path.Combine(root,"portable-check")).FullName;
+        Check(Guard.Digest(LiveSupport.Tool(toolDir),CancellationToken.None)==Guard.Digest(tool,CancellationToken.None),"bundled extractor matches CI copy");
         string cache=Path.Combine(root,".gamma-cache");
         string dl=Directory.CreateDirectory(Path.Combine(cache,"downloads")).FullName;
+        string broken=Path.Combine(dl,"Stalker_GAMMA-"+Catalog.Revision.Substring(0,8)+".zip");
+        File.WriteAllBytes(broken,new byte[]{80,75,3,4,0,0,0,0,0});
+        Check(!LiveSupport.HasPayload(broken),"truncated central directory rejected before reuse");
         Directory.CreateDirectory(Path.Combine(root,"GAMMA","mods"));
         string bin=Directory.CreateDirectory(Path.Combine(root,"Anomaly","bin")).FullName;
         File.WriteAllText(Path.Combine(bin,"AnomalyDX11.exe"),"test");
@@ -107,9 +112,12 @@ sealed class LiveFlowTests : HttpMessageHandler
             var paused=run();
             Check(File.Exists(Guard.Child(root,"GAMMA/mods/"+camp)),"long GitHub path installed without wrapper");
             Check(paused.ManualCount==1 && !paused.Succeeded && !LiveSupport.Complete(root),"blocked download never signals success");
-            File.WriteAllBytes(Path.Combine(dl,paused.ManualDownloads.Single().FileName),Zip("gamedata/test.txt"));
+            string selected=Path.Combine(root,"download (1).zip");
+            File.WriteAllBytes(selected,Zip("gamedata/test.txt"));
+            live.SelectedFiles[paused.ManualDownloads.Single().FileName]=selected;
             var done=run();
             Check(done.Succeeded && LiveSupport.Complete(root) && coreRequests==4,"manual retry reused all four repository archives");
+            Check(File.Exists(selected) && LiveSupport.VerifyLayout(root).StartsWith("DX11"),"manual archive kept and layout verified");
             Check(File.ReadAllText(settings)=="my settings","existing user.ltx survives both passes");
             Check(File.Exists(Guard.Child(root,"GAMMA/mods/312- Gunslinger Guns for Anomaly - Team/gamedata/weapons.txt")),"Gunslinger merged into profile");
         }
