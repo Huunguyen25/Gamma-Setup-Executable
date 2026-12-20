@@ -202,6 +202,7 @@ sealed class SpecialRepoSpec
     public string ArchivePrefix;
     public string SourceSubpath;
     public string DestinationTarget; // "GAMMA/mods", "Anomaly", "ProfileMod"
+    public bool DirectoriesOnly;     // Exclude root LICENSE/README files when overlaying mod directories
     public int OverlayOrder;
     public bool Validated;
     public string Notes;
@@ -228,8 +229,8 @@ static class SpecialRepos
         SourceSubpath = "G.A.M.M.A",
         DestinationTarget = "GAMMA/mods+Anomaly",
         OverlayOrder = 10,
-        Validated = true,
-        Notes = "Metadata blobs pinned locally at commit 91ad3917; full archive overlay requires live verification."
+        Validated = false,
+        Notes = "Metadata blobs verified locally at commit 91ad3917 (definition v920, no Git LFS); full archive overlay still requires live verification."
     };
 
     public static readonly SpecialRepoSpec GammaSetup = new SpecialRepoSpec
@@ -243,7 +244,21 @@ static class SpecialRepos
         DestinationTarget = "GAMMA/mods",
         OverlayOrder = 20,
         Validated = false,
-        Notes = "Candidate commit observed during audit. Mapping modpack_addons -> GAMMA/mods pending live confirmation."
+        Notes = "Live root verified: contains modpack_addons (10 folders) and modpack_patches (appdata/bin/gamedata). Full overlay test pending."
+    };
+
+    public static readonly SpecialRepoSpec GammaSetupPatches = new SpecialRepoSpec
+    {
+        Id = "gamma_setup_patches",
+        Owner = "Grokitach",
+        Repo = "gamma_setup",
+        CommitSha = "cb58077bb9aca5c485702a63821b3381abc8722e",
+        ArchivePrefix = "gamma_setup",
+        SourceSubpath = "modpack_patches",
+        DestinationTarget = "Anomaly",
+        OverlayOrder = 25,
+        Validated = false,
+        Notes = "Live root verified: modpack_patches contains appdata/, bin/, gamedata/. Overlay order vs Stalker_GAMMA pending live confirmation."
     };
 
     public static readonly SpecialRepoSpec GammaLargeFilesV2 = new SpecialRepoSpec
@@ -255,9 +270,10 @@ static class SpecialRepos
         ArchivePrefix = "gamma_large_files_v2",
         SourceSubpath = "",
         DestinationTarget = "GAMMA/mods",
+        DirectoriesOnly = true,
         OverlayOrder = 30,
         Validated = false,
-        Notes = "Candidate commit observed during audit. Mapping root -> GAMMA/mods pending live confirmation."
+        Notes = "Live root verified: 9 mod folders (incl. G.A.M.M.A. Large Files, Retrogue's Additional Weapons, Boomsticks and Sharpsticks 2022 Guns) plus LICENSE/README.md to exclude."
     };
 
     public static readonly SpecialRepoSpec TeivazGunslinger = new SpecialRepoSpec
@@ -267,16 +283,17 @@ static class SpecialRepos
         Repo = "teivaz_anomaly_gunslinger",
         CommitSha = "d31ed61d91629329dec67c81706959ec8b2fd642",
         ArchivePrefix = "teivaz_anomaly_gunslinger",
-        SourceSubpath = "gamedata",
+        SourceSubpath = "",
         DestinationTarget = "ProfileMod",
+        DirectoriesOnly = true,
         OverlayOrder = 40,
         Validated = false,
-        Notes = "Candidate commit observed during audit. Mapping gamedata -> target profile mod pending live confirmation."
+        Notes = "Live root verified: contains 8 weapon folders (AEK, Groza, MP5TACO/MP5/MP5SD, P90, PISTOL PACK SERIES REPLACER, PM/PB/PMM/APS, SIG550, TOZ), NOT a root gamedata/ folder. Exact per-folder targets pending live confirmation."
     };
 
     public static readonly SpecialRepoSpec[] All = new[]
     {
-        StalkerGamma, GammaSetup, GammaLargeFilesV2, TeivazGunslinger
+        StalkerGamma, GammaSetup, GammaSetupPatches, GammaLargeFilesV2, TeivazGunslinger
     };
 
     public static string ResolveRepoContentRoot(string extractedDir, SpecialRepoSpec spec)
@@ -298,10 +315,18 @@ static class SpecialRepos
 
     public static int OverlayDirectory(string sourceDir, string destDir, bool overwrite, CancellationToken token)
     {
+        return OverlayDirectory(sourceDir, destDir, overwrite, false, token);
+    }
+
+    public static int OverlayDirectory(string sourceDir, string destDir, bool overwrite, bool directoriesOnly, CancellationToken token)
+    {
         Guard.Require(Directory.Exists(sourceDir), "Missing overlay source: " + sourceDir);
         Guard.Plain(sourceDir);
         int copied = 0;
-        foreach (string file in SevenZip.Files(sourceDir))
+        var entries = directoriesOnly
+            ? Directory.EnumerateDirectories(sourceDir).SelectMany(d => SevenZip.Files(d))
+            : SevenZip.Files(sourceDir);
+        foreach (string file in entries)
         {
             token.ThrowIfCancellationRequested();
             string rel = file.Substring(sourceDir.Length + 1);
@@ -348,9 +373,39 @@ sealed class ApiCompareReport
 static class ApiCatalog
 {
     public const string Endpoint = "https://stalker-gamma.com/api/client/v1/mods/list";
-    public static bool LiveSchemaValidated { get { return false; } }
+    // Verified 2026-12-19: the live endpoint returns TSV (modpack_maker_list format), NOT JSON.
+    // Live capture: 129,424 bytes, 502 lines, 483 mods, 459 with MD5 + archive name, 24 GitHub URLs without MD5.
+    public const string ObservedLiveFormat = "TSV (modpack_maker_list)";
+    public const string ObservedLiveSha256 = "8f9f39d3dac99508d9587792c58cec88cc60332bf12c0119dd0bb583e1763de0";
+    public static bool LiveSchemaValidated { get { return true; } }
 
-    public static List<ApiModRecord> Parse(string json)
+    public static List<ApiModRecord> ParseTsv(string tsv)
+    {
+        var mods = Catalog.Parse(tsv);
+        return mods.Select(m => new ApiModRecord
+        {
+            Id = m.Number.ToString(),
+            Name = m.Name,
+            Patch = m.Patch,
+            DownloadUrl = m.Source,
+            ModDbUrl = m.Page,
+            ArchiveName = m.Archive,
+            Md5 = m.Md5,
+            Sha256 = m.Sha256,
+            Instructions = String.Join(":", m.Selections ?? new string[0])
+        }).ToList();
+    }
+
+    public static List<ApiModRecord> Parse(string payload)
+    {
+        Guard.Require(!String.IsNullOrWhiteSpace(payload), "Empty GAMMA API response.");
+        string trimmed = payload.TrimStart();
+        if (trimmed.StartsWith("{") || trimmed.StartsWith("["))
+            return ParseJson(payload);
+        return ParseTsv(payload);
+    }
+
+    public static List<ApiModRecord> ParseJson(string json)
     {
         Guard.Require(!String.IsNullOrWhiteSpace(json), "Empty GAMMA API response.");
         var serializer = new JavaScriptSerializer { MaxJsonLength = 32000000 };
@@ -502,6 +557,7 @@ sealed class ProfileMatchReport
     public int TotalProfileEntries;
     public int Separators;
     public int ExactMatches;
+    public List<string> CaseOnlyMismatches = new List<string>();
     public List<string> UnmatchedMakerFolders = new List<string>();
     public List<string> UnmatchedProfileEntries = new List<string>();
 }
@@ -517,7 +573,11 @@ static class Catalog
     public const string BaseHash = "e564d9110e673eacfa5604b0837f6e6208eae4cd46cd5682326ed59f931527ae";
     public const string BaseModDbUrl = "https://www.moddb.com/mods/stalker-anomaly/downloads/stalker-anomaly-153";
     public const string Mo2Version = "2.5.2";
+    public const string Mo2AssetName = "Mod.Organizer-2.5.2.7z";
+    public const long Mo2AssetSizeBytes = 149660212;
     public const string Mo2ReleaseUrl = "https://github.com/ModOrganizer2/modorganizer/releases/tag/v2.5.2";
+    public const string GammaLargeFilesPlaceholderUrl = "https://www.moddb.com/addons/start/222467";
+    public const string DefinitionVersion = "920";
     public static readonly Dictionary<string, string> Hashes = new Dictionary<string, string> {
         {Maker,"6acb4720f705bbecf0a61cb4ff5aa4ee3b38fb4843cd417ab032e2a1f96fadc4"},
         {Order,"97e5ae965699987a51e388807feb4312f439186e43796245bf7f70818d994c1a"},
@@ -580,11 +640,13 @@ static class Catalog
     public static ProfileMatchReport MatchProfile(List<Mod> mods, string[] profileNames)
     {
         var report = new ProfileMatchReport { TotalProfileEntries = profileNames.Length };
+        var exactSet = new HashSet<string>(profileNames, StringComparer.Ordinal);
         var profileSet = new HashSet<string>(profileNames, StringComparer.OrdinalIgnoreCase);
         var makerSet = new HashSet<string>(mods.Select(m => m.Folder), StringComparer.OrdinalIgnoreCase);
         foreach (var mod in mods)
         {
-            if (profileSet.Contains(mod.Folder)) report.ExactMatches++;
+            if (exactSet.Contains(mod.Folder)) report.ExactMatches++;
+            else if (profileSet.Contains(mod.Folder)) report.CaseOnlyMismatches.Add(mod.Folder);
             else report.UnmatchedMakerFolders.Add(mod.Folder);
         }
         foreach (var name in profileNames)

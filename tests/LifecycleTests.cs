@@ -194,5 +194,69 @@ static class LifecycleTests
         string redacted = DiagnosticsLog.Redact("Authorization: Bearer secret123 token=abc path=" + Environment.GetFolderPath(Environment.SpecialFolder.UserProfile) + "\\x");
         Assert(!redacted.Contains("secret123") && !redacted.Contains("abc") && redacted.Contains("%USERPROFILE%"),
             "DiagnosticsLog redacts secrets and user profile path");
+
+        // 11. Stalker_GAMMA consistency check & live TSV API parser.
+        Assert(!SpecialRepos.StalkerGamma.Validated && SpecialRepos.GammaLargeFilesV2.DirectoriesOnly,
+            "SpecialRepos flags match live verification status");
+        var tsvApi = ApiCatalog.Parse("Audio\n" + sharedUrl + "\tOptA\t- A\tOne\thttps://www.moddb.com/page\tmod_a.zip\t0123456789abcdef0123456789abcdef\n");
+        Assert(tsvApi.Count == 1 && tsvApi[0].ArchiveName == "mod_a.zip" && tsvApi[0].Md5 == "0123456789abcdef0123456789abcdef",
+            "ApiCatalog parses live TSV format with archive name and MD5");
+
+        // 12. Catalog.MatchProfile distinguishes case-only mismatches from missing entries.
+        var pm = Catalog.MatchProfile(Catalog.Parse("Audio\n" + sharedUrl + "\t0\t- verdatim\tTooltips\n"), new[] { "2- Tooltips - Verdatim" });
+        Assert(pm.CaseOnlyMismatches.Count == 1 && pm.UnmatchedMakerFolders.Count == 0,
+            "MatchProfile separates case-only mismatches from missing entries");
+
+        // 13. DirectoriesOnly overlay skips root LICENSE/README files.
+        string glfSrc = Path.Combine(dir, "glf_src");
+        string glfDst = Path.Combine(dir, "glf_dst");
+        Directory.CreateDirectory(Path.Combine(glfSrc, "SomeMod", "gamedata"));
+        File.WriteAllText(Path.Combine(glfSrc, "LICENSE"), "gpl");
+        File.WriteAllText(Path.Combine(glfSrc, "README.md"), "readme");
+        File.WriteAllText(Path.Combine(glfSrc, "SomeMod", "gamedata", "a.txt"), "ok");
+        SpecialRepos.OverlayDirectory(glfSrc, glfDst, true, true, none);
+        Assert(File.Exists(Path.Combine(glfDst, "SomeMod", "gamedata", "a.txt")) &&
+               !File.Exists(Path.Combine(glfDst, "LICENSE")) && !File.Exists(Path.Combine(glfDst, "README.md")),
+               "DirectoriesOnly overlay excludes root LICENSE and README");
+
+        // 14. Cache.CollectProtectedHashes protects active receipt and journal hashes.
+        var prot = Cache.CollectProtectedHashes(dest, cacheDir);
+        Assert(prot.Contains(plan.Anomaly.Hash) && prot.Contains(sharedMod.Hash) && prot.Contains(plan.Gamma.Hash),
+            "CollectProtectedHashes protects receipt and journal archive hashes");
+
+        // 15. ManifestResolver flags .rar archives when full 7z.exe is missing.
+        var rarModList = Catalog.Parse("Audio\n" + sharedUrl + "\t0\t- Dev\tRarMod\thttps://www.moddb.com/page\tmod.rar\t0123456789abcdef0123456789abcdef\n");
+        var rNo7z = ManifestResolver.EvaluateLiveReadiness(rarModList, new[] { "2- RarMod - Dev" }, true, true, false);
+        var rWith7z = ManifestResolver.EvaluateLiveReadiness(rarModList, new[] { "2- RarMod - Dev" }, true, true, true);
+        Assert(rNo7z.Blockers.Any(b => b.Contains(".rar")) && !rWith7z.Blockers.Any(b => b.Contains(".rar")),
+            "EvaluateLiveReadiness gates .rar mods on full 7z.exe");
+
+        // 16. PlanBuilder end-to-end pipeline: Cache -> Journal -> InstallJob -> UserLtx merge.
+        string pbDest = Path.Combine(dir, "pb_inst");
+        string pbCacheDir = Path.Combine(dir, "pb_cache");
+        string oldUserLtx = Path.Combine(dir, "old_user.ltx");
+        File.WriteAllText(oldUserLtx, "renderer renderer_r3\r\ncustom_bind 1\r\n");
+        var pbCache = new Cache(pbCacheDir, null);
+        var pbReq = new ResolvedPipelineRequest
+        {
+            InstallRoot = pbDest,
+            CacheDir = pbCacheDir,
+            Revision = plan.Revision,
+            MakerHash = plan.MakerHash,
+            ProfileHash = plan.ProfileHash,
+            DefaultHash = plan.DefaultHash,
+            CacheMode = CacheMode.Standard,
+            Anomaly = new TrustedSourceSpec { Id = "anomaly", Kind = "Anomaly", Label = "Anomaly", LocalPath = plan.Anomaly.LocalPath, ExpectedSha256 = plan.Anomaly.Hash, SizeLimit = 100000, ExpandedLimit = 100000 },
+            Organizer = new TrustedSourceSpec { Id = "mo2", Kind = "MO2", Label = "MO2", LocalPath = plan.Organizer.LocalPath, ExpectedSha256 = plan.Organizer.Hash, SizeLimit = 100000, ExpandedLimit = 100000 },
+            Gamma = new TrustedSourceSpec { Id = "gamma", Kind = "Repo", Label = "Stalker_GAMMA", LocalPath = plan.Gamma.LocalPath, ExpectedSha256 = plan.Gamma.Hash, SizeLimit = 100000, ExpandedLimit = 100000 },
+            ExistingUserLtxPath = oldUserLtx
+        };
+        pbReq.ModSources["2"] = new TrustedSourceSpec { Id = "mod-2", Kind = "Mod", Label = "One", Url = sharedUrl, LocalPath = sharedMod.LocalPath, ExpectedSha256 = sharedMod.Hash, SizeLimit = 100000, ExpandedLimit = 100000 };
+        pbReq.ModSources["3"] = new TrustedSourceSpec { Id = "mod-3", Kind = "Mod", Label = "Two", Url = sharedUrl, LocalPath = sharedMod.LocalPath, ExpectedSha256 = sharedMod.Hash, SizeLimit = 100000, ExpandedLimit = 100000 };
+        var pbOut = PlanBuilder.AcquireAndInstallAsync(pbReq, pbCache, new SevenZip(sevenZipPath), none, _ => { }).GetAwaiter().GetResult();
+        string mergedLtx = File.ReadAllText(Path.Combine(pbDest, "Anomaly", "appdata", "user.ltx"));
+        Assert(pbOut.Journal.Completed && pbOut.DedupedSkipped == 1 && pbOut.UserLtxResult != null &&
+               mergedLtx.Contains("renderer renderer_r3") && mergedLtx.Contains("custom_bind 1"),
+               "PlanBuilder executes full Cache -> Journal -> InstallJob -> UserLtx merge pipeline");
     }
 }

@@ -43,7 +43,8 @@ static class Review
                 var names = Catalog.Profile(File.ReadAllText(Path.Combine(cacheDirectory, Catalog.Hashes[Catalog.Order])));
                 var profileMatch = Catalog.MatchProfile(records, names);
                 var deduped = Catalog.GroupByDownload(records);
-                var readiness = ManifestResolver.EvaluateLiveReadiness(records, names, ApiCatalog.LiveSchemaValidated, false);
+                bool hasFull7z = new SevenZip(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "7zr.exe")).HasFullExtractor;
+                var readiness = ManifestResolver.EvaluateLiveReadiness(records, names, ApiCatalog.LiveSchemaValidated, false, hasFull7z);
                 var storage = StoragePreflight.Evaluate(
                     folder,
                     cacheDirectory,
@@ -61,17 +62,23 @@ static class Review
                     Ready = readiness.CanRunLiveInstall,
                     Repository = Catalog.Raw,
                     Revision = Catalog.Revision,
+                    DefinitionVersion = Catalog.DefinitionVersion,
+                    ApiFormat = ApiCatalog.ObservedLiveFormat,
+                    ApiObservedSha256 = ApiCatalog.ObservedLiveSha256,
                     Files = Catalog.Hashes,
-                    SpecialRepos = SpecialRepos.All.Select(r => new { r.Id, r.CommitSha, r.DestinationTarget, r.Validated, r.Notes }),
+                    SpecialRepos = SpecialRepos.All.Select(r => new { r.Id, r.CommitSha, r.DestinationTarget, r.DirectoriesOnly, r.Validated, r.Notes }),
                     AnomalySha256 = Catalog.BaseHash,
                     AnomalyChecked = local != null,
+                    HasFullSevenZip = hasFull7z,
                     Mods = records,
                     UniqueDownloads = deduped.Count,
                     Profile = names,
                     Unmatched = profileMatch.UnmatchedMakerFolders,
+                    CaseOnlyMismatches = profileMatch.CaseOnlyMismatches,
                     UnmatchedProfileEntries = profileMatch.UnmatchedProfileEntries,
                     WithoutPublishedDigest = missing,
                     LiveBlockers = readiness.Blockers,
+                    LiveWarnings = readiness.Warnings,
                     StoragePassed = storage.Passed,
                     StorageErrors = storage.Errors
                 };
@@ -80,9 +87,9 @@ static class Review
                 File.WriteAllText(target + ".part", new JavaScriptSerializer { MaxJsonLength = 16000000 }.Serialize(result));
                 File.Move(target + ".part", target);
                 return records.Count + " mods (" + deduped.Count + " unique downloads)   /   " + names.Length + " profile entries   /   " +
-                    profileMatch.UnmatchedMakerFolders.Count + " unmatched names\r\n" +
+                    profileMatch.UnmatchedMakerFolders.Count + " unmatched names (" + profileMatch.CaseOnlyMismatches.Count + " case-only)\r\n" +
                     missing + " records lack a digest. " + readiness.Blockers.Count + " live install blockers remain.\r\n" +
-                    "Storage (" + cacheMode + "): " + (storage.Passed ? "OK" : String.Join("; ", storage.Errors.Take(1))) + "\r\n" +
+                    "Full 7z.exe (RAR support): " + (hasFull7z ? "detected" : "missing") + "   •   Storage (" + cacheMode + "): " + (storage.Passed ? "OK" : String.Join("; ", storage.Errors.Take(1))) + "\r\n" +
                     (local == null ? "Anomaly archive not selected." : "Anomaly SHA-256 verified.") +
                     "\r\nReport saved in cache. No game files installed.";
             }

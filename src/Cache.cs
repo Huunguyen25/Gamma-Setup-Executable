@@ -176,6 +176,80 @@ sealed class Cache
         return LoadIndex().TryGetValue(sha, out meta) ? meta : null;
     }
 
+    // Collects every hash referenced by pinned catalog metadata, active install receipt, active journal,
+    // and offline bundle manifests so cache pruning never removes required or rollback-critical files.
+    public static HashSet<string> CollectProtectedHashes(string installRoot, string cacheDir)
+    {
+        var protectedHashes = new HashSet<string>(Catalog.Hashes.Values, StringComparer.OrdinalIgnoreCase);
+        protectedHashes.Add(Catalog.BaseHash);
+
+        if (!String.IsNullOrEmpty(installRoot))
+        {
+            string receiptPath = Path.Combine(installRoot, "install.json");
+            if (File.Exists(receiptPath))
+            {
+                try
+                {
+                    var receipt = InstallJob.LoadReceipt(installRoot);
+                    if (receipt.Plan != null)
+                    {
+                        if (receipt.Plan.Anomaly != null && !String.IsNullOrEmpty(receipt.Plan.Anomaly.Hash)) protectedHashes.Add(receipt.Plan.Anomaly.Hash);
+                        if (receipt.Plan.Organizer != null && !String.IsNullOrEmpty(receipt.Plan.Organizer.Hash)) protectedHashes.Add(receipt.Plan.Organizer.Hash);
+                        if (receipt.Plan.Gamma != null && !String.IsNullOrEmpty(receipt.Plan.Gamma.Hash)) protectedHashes.Add(receipt.Plan.Gamma.Hash);
+                        if (receipt.Plan.AdditionalRepos != null)
+                            foreach (var r in receipt.Plan.AdditionalRepos)
+                                if (r.Archive != null && !String.IsNullOrEmpty(r.Archive.Hash)) protectedHashes.Add(r.Archive.Hash);
+                        if (receipt.Plan.Mods != null)
+                            foreach (var m in receipt.Plan.Mods.Values)
+                                if (m != null && !String.IsNullOrEmpty(m.Hash)) protectedHashes.Add(m.Hash);
+                    }
+                }
+                catch { }
+            }
+
+            string journalPath = InstallJournal.DefaultPath(installRoot);
+            if (File.Exists(journalPath))
+            {
+                try
+                {
+                    var j = InstallJournal.Load(journalPath);
+                    foreach (var item in j.Items)
+                        if (!String.IsNullOrEmpty(item.ExpectedSha256)) protectedHashes.Add(item.ExpectedSha256);
+                }
+                catch { }
+            }
+        }
+
+        if (!String.IsNullOrEmpty(cacheDir) && Directory.Exists(cacheDir))
+        {
+            string cacheJournal = Path.Combine(cacheDir, "install-journal.json");
+            if (File.Exists(cacheJournal))
+            {
+                try
+                {
+                    var j = InstallJournal.Load(cacheJournal);
+                    foreach (var item in j.Items)
+                        if (!String.IsNullOrEmpty(item.ExpectedSha256)) protectedHashes.Add(item.ExpectedSha256);
+                }
+                catch { }
+            }
+            string bundleManifest = Path.Combine(cacheDir, "bundle.json");
+            if (File.Exists(bundleManifest))
+            {
+                try
+                {
+                    var m = new JavaScriptSerializer { MaxJsonLength = 16000000 }
+                        .Deserialize<OfflineBundleManifest>(File.ReadAllText(bundleManifest));
+                    if (m != null && m.ArchiveHashes != null)
+                        foreach (var sha in m.ArchiveHashes.Values)
+                            if (!String.IsNullOrEmpty(sha)) protectedHashes.Add(sha);
+                }
+                catch { }
+            }
+        }
+        return protectedHashes;
+    }
+
     public CachePrunePlan PreviewPrune(ISet<string> pinnedHashes, ISet<string> activeHashes = null)
     {
         var plan = new CachePrunePlan();

@@ -21,6 +21,7 @@ sealed class RepoOverlay
     public string ArchivePrefix { get; set; }
     public string SourceSubpath { get; set; }
     public string DestinationTarget { get; set; } // "GAMMA/mods" or "Anomaly" or "ProfileMod:<folder>"
+    public bool DirectoriesOnly { get; set; }
     public Artifact Archive { get; set; }
 }
 
@@ -168,11 +169,20 @@ sealed class InstallJob
         var staged = Path.Combine(work, "install");
         var game = Path.Combine(staged, "Anomaly");
         var gamma = Path.Combine(staged, "GAMMA");
-        InstallJournal journal = !String.IsNullOrEmpty(journalPath) ? new InstallJournal
+        InstallJournal journal = null;
+        if (!String.IsNullOrEmpty(journalPath))
         {
-            InstallRoot = destination,
-            Revision = plan.Revision
-        } : null;
+            if (File.Exists(journalPath))
+            {
+                journal = InstallJournal.Load(journalPath);
+                if (String.IsNullOrEmpty(journal.InstallRoot)) journal.InstallRoot = destination;
+                if (String.IsNullOrEmpty(journal.Revision)) journal.Revision = plan.Revision;
+            }
+            else
+            {
+                journal = new InstallJournal { InstallRoot = destination, Revision = plan.Revision };
+            }
+        }
 
         using (var gate = new FileStream(destination + ".install.lock", FileMode.CreateNew, FileAccess.Write, FileShare.None, 1, FileOptions.DeleteOnClose))
         {
@@ -181,9 +191,9 @@ sealed class InstallJob
             {
                 if (journal != null)
                 {
-                    journal.Items.Add(new JobItemRecord { Id = "gamma", Kind = "Repo", Label = "Stalker_GAMMA", ExpectedSha256 = plan.Gamma.Hash, State = JobItemState.Extracting });
-                    journal.Items.Add(new JobItemRecord { Id = "anomaly", Kind = "Anomaly", Label = "Anomaly", ExpectedSha256 = plan.Anomaly.Hash, State = JobItemState.Pending });
-                    journal.Items.Add(new JobItemRecord { Id = "mo2", Kind = "MO2", Label = "MO2", ExpectedSha256 = plan.Organizer.Hash, State = JobItemState.Pending });
+                    EnsureJournalItem(journal, "gamma", "Repo", "Stalker_GAMMA", plan.Gamma.Hash, JobItemState.Extracting);
+                    EnsureJournalItem(journal, "anomaly", "Anomaly", "Anomaly", plan.Anomaly.Hash, JobItemState.Pending);
+                    EnsureJournalItem(journal, "mo2", "MO2", "MO2", plan.Organizer.Hash, JobItemState.Pending);
                     journal.Save(journalPath);
                 }
 
@@ -203,7 +213,7 @@ sealed class InstallJob
                     journal.SetState("gamma", JobItemState.Staged);
                     journal.SetState("anomaly", JobItemState.Extracting);
                     foreach (var m in mods)
-                        journal.Items.Add(new JobItemRecord { Id = "mod-" + m.Number, Kind = "Mod", Label = m.Folder, SourceUrl = m.Source, ExpectedSha256 = plan.Mods[m.Number.ToString()].Hash, State = JobItemState.Pending });
+                        EnsureJournalItem(journal, "mod-" + m.Number, "Mod", m.Folder, plan.Mods[m.Number.ToString()].Hash, JobItemState.Pending, m.Source);
                     journal.Save(journalPath);
                 }
 
@@ -251,14 +261,14 @@ sealed class InstallJob
                         };
                         string contentRoot = SpecialRepos.ResolveRepoContentRoot(extraDir, spec);
                         if (String.Equals(extra.DestinationTarget, "GAMMA/mods", StringComparison.OrdinalIgnoreCase))
-                            SpecialRepos.OverlayDirectory(contentRoot, modRoot, true, token);
+                            SpecialRepos.OverlayDirectory(contentRoot, modRoot, true, extra.DirectoriesOnly, token);
                         else if (String.Equals(extra.DestinationTarget, "Anomaly", StringComparison.OrdinalIgnoreCase))
-                            SpecialRepos.OverlayDirectory(contentRoot, game, true, token);
+                            SpecialRepos.OverlayDirectory(contentRoot, game, true, extra.DirectoriesOnly, token);
                         else if (extra.DestinationTarget != null && extra.DestinationTarget.StartsWith("ProfileMod:", StringComparison.OrdinalIgnoreCase))
                         {
                             string modName = extra.DestinationTarget.Substring("ProfileMod:".Length);
                             string targetModDir = Guard.Child(modRoot, modName);
-                            SpecialRepos.OverlayDirectory(contentRoot, Path.Combine(targetModDir, "gamedata"), true, token);
+                            SpecialRepos.OverlayDirectory(contentRoot, Path.Combine(targetModDir, "gamedata"), true, extra.DirectoriesOnly, token);
                         }
                         else
                             throw new InvalidDataException("Unsupported overlay destination target: " + extra.DestinationTarget);
@@ -296,7 +306,19 @@ sealed class InstallJob
         }
     }
 
-    static JavaScriptSerializer Json() { return new JavaScriptSerializer { MaxJsonLength = 64000000 }; }
+    static void EnsureJournalItem(InstallJournal journal, string id, string kind, string label, string sha, JobItemState state, string sourceUrl = null)
+    {
+        var existing = journal.Items.FirstOrDefault(i => String.Equals(i.Id, id, StringComparison.OrdinalIgnoreCase));
+        if (existing != null)
+        {
+            existing.State = state;
+            existing.UpdatedUtc = DateTime.UtcNow.ToString("o");
+            return;
+        }
+        journal.Items.Add(new JobItemRecord { Id = id, Kind = kind, Label = label, SourceUrl = sourceUrl, ExpectedSha256 = sha, State = state });
+    }
+
+    static JavaScriptSerializer Json() { return new JavaScriptSerializer { MaxJsonLength=64000000 }; }
     static bool UserOwned(string key)
     {
         return new[] { "Anomaly/appdata/", "GAMMA/profiles/", "GAMMA/ModOrganizer.ini", "GAMMA/overwrite/" }

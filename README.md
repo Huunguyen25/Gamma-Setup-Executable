@@ -24,10 +24,10 @@ CI pins x64 .NET SDK `10.0.100` (local builds fall back to any installed SDK wit
 
 ## Remaining live blockers
 
-- Capture and validate the live GAMMA API schema (`stalker-gamma.com/api/client/v1/mods/list`).
-- Resolve 465 mod records lacking published digests and 15 unmatched MO2 profile folder names.
-- Confirm layouts/LFS behavior and pin commits for `gamma_setup`, `gamma_large_files_v2`, and `teivaz_anomaly_gunslinger`.
-- Pin the official Mod Organizer 2 v2.5.2 release archive SHA-256.
+- Pin the official Mod Organizer 2 `v2.5.2` archive SHA-256 (`Mod.Organizer-2.5.2.7z`, `149,660,212` B; GitHub API publishes no digest).
+- Resolve the 24 GitHub mod records lacking published MD5 digests in the live TSV API feed (`459/483` now have MD5 + archive name).
+- Decide on `.rar` extraction support on clean Windows installs (`46` of `459` named archives are `.rar`; `279` `.zip`, `133` `.7z`, `0` multipart).
+- Finalize overlay/target mappings for `gamma_setup` (`modpack_addons` + `modpack_patches`), `gamma_large_files_v2`, `teivaz_anomaly_gunslinger`, and the remaining unmatched profile entries.
 - Run an authorized clean Windows full install, DX11 MO2 launch, and main-menu play test.
 
 See [docs/independent.md](docs/independent.md) for module details, verified checks, blockers, and third-party inventory.

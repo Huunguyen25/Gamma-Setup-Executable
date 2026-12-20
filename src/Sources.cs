@@ -190,26 +190,31 @@ sealed class ManifestReadinessReport
 
 static class ManifestResolver
 {
-    public static ManifestReadinessReport EvaluateLiveReadiness(List<Mod> mods, string[] profileNames, bool apiSchemaValidated, bool mo2DigestPinned)
+    public static ManifestReadinessReport EvaluateLiveReadiness(List<Mod> mods, string[] profileNames, bool apiSchemaValidated, bool mo2DigestPinned, bool hasFullSevenZip = false)
     {
         var report = new ManifestReadinessReport();
         if (!apiSchemaValidated)
-            report.Blockers.Add("Live GAMMA API schema (stalker-gamma.com/api/client/v1/mods/list) has not been captured and validated yet.");
+            report.Blockers.Add("Live GAMMA API response (stalker-gamma.com/api/client/v1/mods/list) has not been validated yet.");
         if (!mo2DigestPinned)
-            report.Blockers.Add("Mod Organizer 2 v2.5.2 release archive SHA-256 is not yet pinned from an authorized download.");
+            report.Blockers.Add("Mod Organizer 2 v2.5.2 archive (" + Catalog.Mo2AssetName + ", " + Catalog.Mo2AssetSizeBytes + " B) SHA-256 is not yet pinned from an authorized download.");
         foreach (var repo in SpecialRepos.All.Where(r => !r.Validated))
-            report.Blockers.Add("Special repository mapping for " + repo.Owner + "/" + repo.Repo + " (candidate " + repo.CommitSha.Substring(0, 8) + ") is unvalidated.");
+            report.Blockers.Add("Special repository mapping for " + repo.Id + " (" + repo.Owner + "/" + repo.Repo + " @ " + repo.CommitSha.Substring(0, 8) + ") is unvalidated.");
 
         if (mods != null)
         {
             int missingDigest = mods.Count(m => m.DigestProvenance == DigestKind.None);
             if (missingDigest > 0)
                 report.Blockers.Add(missingDigest + " mod records lack a published checksum.");
+            int rarCount = mods.Count(m => !String.IsNullOrEmpty(m.Archive) && m.Archive.EndsWith(".rar", StringComparison.OrdinalIgnoreCase));
+            if (rarCount > 0 && !hasFullSevenZip)
+                report.Blockers.Add(rarCount + " mod archives are .rar; bundled 7zr.exe supports .7z only (full 7z.exe or manual extraction required).");
             if (profileNames != null)
             {
                 var match = Catalog.MatchProfile(mods, profileNames);
                 if (match.UnmatchedMakerFolders.Count > 0)
-                    report.Blockers.Add(match.UnmatchedMakerFolders.Count + " maker folder names have no exact MO2 profile match.");
+                    report.Blockers.Add(match.UnmatchedMakerFolders.Count + " maker folder names have no MO2 profile match.");
+                if (match.CaseOnlyMismatches.Count > 0)
+                    report.Warnings.Add(match.CaseOnlyMismatches.Count + " maker folder name(s) differ from modlist.txt only by letter casing.");
             }
         }
         report.CanRunLiveInstall = report.Blockers.Count == 0;

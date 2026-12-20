@@ -248,7 +248,7 @@ class Wizard : Form
 
         Put(body, offline, 4, 268, 250, 32);
 
-        ButtonAt(body, "Verify / Repair", 3, 308, 165, 38, async () =>
+        ButtonAt(body, "Verify", 3, 308, 165, 38, async () =>
         {
             try { await Run(true); } catch (Exception e) { Info(e.Message); }
         });
@@ -320,11 +320,11 @@ class Wizard : Form
             string cdir = ActiveCacheDir(dir);
             if (!Directory.Exists(cdir)) { Info("No cache folder found at " + cdir); return; }
             var cache = new Cache(cdir, null);
-            var pinned = new HashSet<string>(Catalog.Hashes.Values, StringComparer.OrdinalIgnoreCase);
+            var pinned = Cache.CollectProtectedHashes(dir, cdir);
             var plan = cache.PreviewPrune(pinned);
             if (plan.Candidates.Count == 0) { Info("No unreferenced installer cache files can be pruned.\r\nProtected/skipped: " + plan.SkippedProtected.Count); return; }
             var ans = MessageBox.Show(this,
-                "Prune " + plan.Candidates.Count + " unreferenced installer cache entries (" + StoragePreflight.FormatBytes(plan.ReclaimableBytes) + ")?\r\nPinned, user-supplied, and partial files are preserved.",
+                "Prune " + plan.Candidates.Count + " unreferenced installer cache entries (" + StoragePreflight.FormatBytes(plan.ReclaimableBytes) + ")?\r\nActive receipts, journals, offline bundles, user-supplied, and partial files are preserved.",
                 "Confirm cache prune", MessageBoxButtons.YesNo, MessageBoxIcon.Question);
             if (ans == DialogResult.Yes)
             {
@@ -346,7 +346,8 @@ class Wizard : Form
         ButtonAt(body, "Check journal state", 2, 162, 220, 42, () =>
         {
             string dir = Install.Validate(path.Text);
-            string jp = InstallJournal.DefaultPath(dir);
+            string jp = Path.Combine(ActiveCacheDir(dir), "install-journal.json");
+            if (!File.Exists(jp)) jp = InstallJournal.DefaultPath(dir);
             if (!File.Exists(jp)) { Info("No interrupted installation journal found."); return; }
             var j = InstallJournal.Load(jp);
             int downgraded = j.ReconcileWithDisk(CancellationToken.None);
@@ -358,14 +359,57 @@ class Wizard : Form
 
         ButtonAt(body, "Check live readiness", 470, 162, 220, 42, () =>
         {
-            var r = ManifestResolver.EvaluateLiveReadiness(null, null, ApiCatalog.LiveSchemaValidated, false);
-            Info("Live one-click install status: " + (r.CanRunLiveInstall ? "Ready" : "Blocked") + "\r\n\r\n" + String.Join("\r\n- ", r.Blockers));
+            bool hasFull7z = new SevenZip(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "7zr.exe")).HasFullExtractor;
+            var r = ManifestResolver.EvaluateLiveReadiness(null, null, ApiCatalog.LiveSchemaValidated, false, hasFull7z);
+            Info("Live one-click install status: " + (r.CanRunLiveInstall ? "Ready" : "Blocked") +
+                "\r\nAPI format: " + ApiCatalog.ObservedLiveFormat +
+                "\r\nFull 7z.exe (RAR support): " + (hasFull7z ? "detected" : "missing") +
+                "\r\n\r\n- " + String.Join("\r\n- ", r.Blockers));
         });
 
-        LabelAt(body, "Note: Live installation and incremental updates remain gated until the live GAMMA API schema, MO2 v2.5.2 SHA-256, special repo mappings, and missing mod digests are verified against an authorized Windows test.",
-            2, 232, 686, 80, 10, Gold);
+        ButtonAt(body, "Preview / Repair", 2, 218, 220, 40, () => PreviewAndRepair());
+
+        LabelAt(body, "Note: Live installation remains gated until MO2 v2.5.2 SHA-256, special repo overlays, missing GitHub digests, unmatched profile entries, and .rar extraction support are verified in an authorized Windows test.",
+            2, 266, 686, 56, 9, Gold);
         if (target != null)
-            LabelAt(body, "Active path: " + target + "\r\nCache: " + ActiveCacheDir(target), 2, 304, 686, 44, 9, Muted);
+            LabelAt(body, "Active path: " + target + "\r\nCache: " + ActiveCacheDir(target), 2, 318, 686, 36, 9, Muted);
+    }
+
+    void PreviewAndRepair()
+    {
+        string dir = Install.Validate(path.Text);
+        if (!File.Exists(Path.Combine(dir, "install.json")))
+        {
+            Info("No independent installer receipt (install.json) found. Existing folders are left untouched.");
+            return;
+        }
+        var receipt = InstallJob.LoadReceipt(dir);
+        var report = RepairService.InspectPatchAware(dir, receipt, CancellationToken.None);
+        if (report.IsClean)
+        {
+            Info("Installation is clean.\r\nStock valid: " + report.StockValidCount + " | GAMMA replacements: " + report.GammaReplacementCount + "\r\nUser-owned (preserved): " + report.UserOwnedCount);
+            return;
+        }
+        // Build restore source map only from verified files already present in a local repair folder if supplied.
+        var restoreSources = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        var rplan = RepairService.BuildRepairPlan(report, restoreSources);
+        if (!rplan.CanApplyFully)
+        {
+            Info("Discrepancies detected: " + report.MissingCount + " missing, " + report.CorruptCount + " corrupt.\r\n" +
+                "Targeted repair needs verified source files for " + rplan.MissingSourceProvenance.Count + " item(s):\r\n- " +
+                String.Join("\r\n- ", rplan.MissingSourceProvenance.Take(6)) +
+                "\r\n\r\nUser saves, settings, and extra files remain untouched.");
+            return;
+        }
+        var confirm = MessageBox.Show(this,
+            "Restore " + rplan.FilesToRestore.Count + " verified file(s)?\r\nBackups are created automatically and " + rplan.PreservedUserFiles.Count + " user-owned file(s) are preserved.",
+            "Confirm targeted repair", MessageBoxButtons.YesNo, MessageBoxIcon.Question);
+        if (confirm == DialogResult.Yes)
+        {
+            RepairService.ApplyRepair(dir, rplan, restoreSources, receipt.Inventory, Path.Combine(ActiveCacheDir(dir), "backups"), CancellationToken.None);
+            Log("Applied targeted repair for " + rplan.FilesToRestore.Count + " file(s).");
+            Info("Targeted repair completed.");
+        }
     }
 
     void ExportLogs()
@@ -426,8 +470,10 @@ class Wizard : Form
             LabelAt(body, result, 3, 62, 685, 222, 11, Color.White);
             ButtonAt(body, "Open folder", 4, 294, 174, 41, () => Process.Start(new ProcessStartInfo(root) { UseShellExecute = true }));
             ButtonAt(body, "Export logs", 190, 294, 174, 41, () => ExportLogs());
+            if (verify)
+                ButtonAt(body, "Preview repair", 376, 294, 174, 41, () => PreviewAndRepair());
             string playReason;
-            if (Mo2Launcher.CanLaunch(root, out playReason))
+            if (!verify && Mo2Launcher.CanLaunch(root, out playReason))
                 ButtonAt(body, "Play (MO2)", 376, 294, 174, 41, () => Mo2Launcher.LaunchPortable(root), true);
         }
         catch (OperationCanceledException) { LocationPage(); if (!token.IsCancellationRequested) Info("Source timed out. Retry or use local metadata."); }
