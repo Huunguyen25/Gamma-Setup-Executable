@@ -108,13 +108,21 @@ class Sources
         }
         return count;
     }
+    // Explicit char arrays keep cross-builds compatible with .NET Framework 4.8.
+    internal string MediaFolderKey() => new Uri(Links[1]).Segments[2].Trim(new[] { '/' });
+    internal static bool MatchesChecksums(string md)
+    {
+        var lines = md.Split(new[] { '\n' });
+        return Package.All().All(pkg => lines.Any(line => line.Contains(pkg.FileName) &&
+            Regex.Matches(line, "[A-Fa-f0-9]{64}").Cast<Match>().Any(m => pkg.Accepts(m.Value))));
+    }
     public async Task Refresh()
     {
         try
         {
             var md = await http.GetStringAsync(Raw);
             int n = Parse(md);
-            Changed = Package.All().Any(pkg => !md.Split('\n').Any(line => line.Contains(pkg.FileName) && Regex.Matches(line, "[A-Fa-f0-9]{64}").Cast<Match>().Any(m => pkg.Accepts(m.Value))));
+            Changed = !MatchesChecksums(md);
             if (Changed)
             {
                 Status = "Guide checksums changed · review guide";
@@ -126,7 +134,7 @@ class Sources
         MediaPage = null;
         try
         {
-            var key = new Uri(Links[1]).Segments[2].Trim('/');
+            var key = MediaFolderKey();
             string json = await http.GetStringAsync("https://www.mediafire.com/api/1.5/folder/get_content.php?content_type=files&response_format=json&folder_key=" + key);
             dynamic data = new JavaScriptSerializer().DeserializeObject(json);
             foreach (var f in data["response"]["folder_content"]["files"])

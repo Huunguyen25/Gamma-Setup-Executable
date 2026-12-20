@@ -24,6 +24,12 @@ class Smoke
         {
             // Run without downloads, game launchers or free-space requirements.
             Application.SetUnhandledExceptionMode(UnhandledExceptionMode.ThrowException);
+            var sources = new Sources();
+            sources.Parse("https://www.mediafire.com/folder/testkey/STALKER_GAMMA");
+            Assert(sources.MediaFolderKey() == "testkey", "startup MediaFire folder parsing");
+            var guide = string.Join("\r\n", Package.All().Select(p => p.FileName + " " + p.Hash));
+            Assert(Sources.MatchesChecksums(guide), "startup guide checksums");
+            Assert(!Sources.MatchesChecksums(guide.Replace(Package.All()[0].Hash, "bad")), "reject changed guide");
             using (var form = new Wizard(false))
             {
                 form.Show();
