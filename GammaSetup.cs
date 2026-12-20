@@ -138,7 +138,7 @@ class Wizard : Form
     {
         lock (recentLogs)
         {
-            if (recentLogs.Count >= 500) recentLogs.RemoveAt(0);
+            if (recentLogs.Count >= DiagnosticsLog.MaxEvents) recentLogs.RemoveAt(0);
             recentLogs.Add(DateTime.UtcNow.ToString("HH:mm:ss") + " " + message);
         }
     }
@@ -525,12 +525,13 @@ class Wizard : Form
             }
             else
             {
+                Log("PAUSED: "+outcome.Summary);
                 StartPage(1, "PAUSED", "Setup needs attention", "Try again");
                 if(outcome.ManualCount==0)
                     LabelAt(body,outcome.Summary,3,65,680,190,11,Color.White);
                 else
                 {
-                    LabelAt(body,"Select an item, open its source and choose the downloaded archive. Then try again.",3,53,684,48,10,Muted);
+                    LabelAt(body,outcome.Summary,3,53,684,48,9,Muted);
                     var items=Put(body,new ComboBox { DropDownStyle=ComboBoxStyle.DropDownList },3,104,685,32);
                     var reason=LabelAt(body,"",3,151,683,80,10,Color.White);
                     foreach(var item in outcome.ManualDownloads) items.Items.Add(item.Name+"   •   "+item.FileName);
@@ -559,6 +560,7 @@ class Wizard : Form
                 ButtonAt(body,"Downloads",4,288,170,42,()=>Process.Start(new ProcessStartInfo(folder){UseShellExecute=true}));
                 string list=Path.Combine(cacheDir,outcome.ManualCount>0?"pending-downloads.txt":"missing-mods.txt");
                 if(File.Exists(list)) ButtonAt(body,"Full list",184,288,185,42,()=>Process.Start(new ProcessStartInfo(list){UseShellExecute=true}));
+                ButtonAt(body,"Export logs",374,288,120,42,()=>ExportLogs());
                 if(outcome.MissingFullSevenZip) ButtonAt(body,"Get 7-Zip",500,288,144,42,()=>Process.Start(new ProcessStartInfo("https://www.7-zip.org/"){UseShellExecute=true}));
             }
         }
@@ -621,3 +623,4 @@ class Wizard : Form
         finally { stop.Dispose(); stop = null; }
     }
 }
+

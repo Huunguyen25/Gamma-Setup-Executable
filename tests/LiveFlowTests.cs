@@ -14,6 +14,7 @@ sealed class LiveFlowTests : HttpMessageHandler
 {
     readonly Dictionary<string,byte[]> bodies = new Dictionary<string,byte[]>();
     int coreRequests;
+    int modDbRequests;
     const string addon = "https://github.com/sample/test/releases/download/v1/a.zip";
     const string texture = "76- Boomsticks and Sharpsticks - Mich/gamedata/textures/wpn/wpn_addon_crosshair_docter_dynamic.dds";
     const string camp = "203- YACS Better Campfire Saves (forces campfire saves but they are better) - Ishmaeel/gamedata/scripts/ish_campfire_saving.script";
@@ -23,6 +24,7 @@ sealed class LiveFlowTests : HttpMessageHandler
         string url = req.RequestUri.AbsoluteUri;
         byte[] data;
         if(url.Contains("/archive/")) Interlocked.Increment(ref coreRequests);
+        if(req.RequestUri.Host=="www.moddb.com") Interlocked.Increment(ref modDbRequests);
         if(!bodies.TryGetValue(url,out data))
             return Task.FromResult(new HttpResponseMessage(HttpStatusCode.Forbidden));
         return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK){Content=new ByteArrayContent(data)});
@@ -86,10 +88,12 @@ sealed class LiveFlowTests : HttpMessageHandler
         string settings=Path.Combine(Directory.CreateDirectory(Path.Combine(root,"Anomaly","appdata")).FullName,"user.ltx");
         File.WriteAllText(settings,"my settings");
         Check(LiveSupport.ChooseRoot(root)==root && LiveSupport.InProgress(root),"resume original layout without nesting");
-        string maker="Audio\n"+addon+"\t0\t- Dev\tTest\n"+String.Concat(Enumerable.Repeat("Group\n",309))+
+        string maker="Audio\n"+addon+"\t0\t- Dev\tTest\n"+String.Concat(Enumerable.Range(1,4).Select(n=>"https://www.moddb.com/addons/start/"+n+"\t0\t- Dev\tBlocked "+n+"\n"))+
+            String.Concat(Enumerable.Repeat("Group\n",305))+
             Catalog.GammaLargeFilesPlaceholderUrl+"\t0\t- Team\tGunslinger Guns for Anomaly\n";
         Bind(Catalog.Maker,maker);
-        Bind(Catalog.Order,"+2- Test - Dev\n+312- Gunslinger Guns for Anomaly - Team\n");
+        Bind(Catalog.Order,"+2- Test - Dev\n"+String.Concat(Enumerable.Range(1,4).Select(n=>"+"+(n+2)+"- Blocked "+n+" - Dev\n"))+
+            "+312- Gunslinger Guns for Anomaly - Team\n");
         Bind(Catalog.Defaults,"default_controls\n");
         bodies[ApiCatalog.Endpoint]=Encoding.UTF8.GetBytes("<html>unexpected</html>");
         foreach(var repo in new[]{SpecialRepos.StalkerGamma,SpecialRepos.GammaSetup,SpecialRepos.GammaLargeFilesV2,SpecialRepos.TeivazGunslinger})
@@ -110,15 +114,38 @@ sealed class LiveFlowTests : HttpMessageHandler
         using(var client=new HttpClient(this))
         {
             var live=new LiveInstaller(tool,client);
-            Func<LiveInstallOutcome> run=()=>live.RunAsync(root,cache,null,CacheMode.Standard,CancellationToken.None,e=>{}).GetAwaiter().GetResult();
+            var events=new System.Collections.Concurrent.ConcurrentBag<LiveProgressEvent>();
+            Func<LiveInstallOutcome> run=()=>live.RunAsync(root,cache,null,CacheMode.Standard,CancellationToken.None,e=>events.Add(e)).GetAwaiter().GetResult();
             var paused=run();
             Check(File.Exists(Guard.Child(root,"GAMMA/mods/"+camp)),"long GitHub path installed without wrapper");
             Check(new FileInfo(Guard.Child(root,"GAMMA/mods/"+texture)).Length==2*1024*1024,"step 3 high-ratio texture installed");
-            Check(paused.ManualCount==1 && !paused.Succeeded && !LiveSupport.Complete(root),"blocked download never signals success");
+            Check(paused.ManualCount==5 && !paused.Succeeded && !LiveSupport.Complete(root),"blocked downloads never signal success");
+            Check(modDbRequests==3 && paused.ManualDownloads.Count(m=>m.Reason.StartsWith("ModDB paused"))==1,
+                "provider pauses after three HTTP failures and defers remaining requests");
+            Check(paused.ManualDownloads.Count(m=>m.Reason.Contains("HTTP 403"))==5,
+                "actual HTTP status preserved instead of empty response");
+            Check(events.Any(e=>e.Title.StartsWith("Processed") && e.Detail.StartsWith("Pending:")),"progress distinguishes failed work");
+            var breaker=new ModDbCircuit(); breaker.Failure("HTTP 429",true);
+            Check(breaker.Paused,"rate limit pauses provider immediately");
+            var stamp=String.Join("|",new[]{SpecialRepos.StalkerGamma,SpecialRepos.GammaSetup,SpecialRepos.GammaLargeFilesV2,SpecialRepos.TeivazGunslinger}.Select(r=>r.CommitSha))+"|"+Catalog.Hashes[Catalog.Maker];
+            string checkpoint=Path.Combine(cache,"live-core-checkpoint.json");
+            Check(LiveSupport.CoreReady(checkpoint,root,stamp,CancellationToken.None),"core checkpoint recorded");
+            string small=Path.Combine(root,"GAMMA","mods","Large","test.txt");
+            File.Delete(small);
+            Check(!LiveSupport.CoreReady(checkpoint,root,stamp,CancellationToken.None),"missing core file invalidates checkpoint");
+            File.WriteAllText(small,"contents");
+            Check(!LiveSupport.CoreReady(checkpoint,root,stamp+"changed",CancellationToken.None),"revision changes invalidate checkpoint");
+            var same=new List<Mod>{new Mod{Number=1,Source="https://www.moddb.com/addons/start/1",Archive="a.zip"},new Mod{Number=2,Source="https://www.moddb.com/addons/start/1",Archive="a.zip"},new Mod{Number=3,Source="https://www.moddb.com/addons/start/2",Archive="a.zip"}};
+            var names=LiveSupport.SafeArchiveNames(same,m=>m.Archive);
+            Check(names[1]==names[2] && names[1]!=names[3],"same filename across distinct sources isolated while shared identity deduplicates");
             string selected=Path.Combine(root,"download (1).zip");
             File.WriteAllBytes(selected,Zip("gamedata/test.txt"));
-            live.SelectedFiles[paused.ManualDownloads.Single().FileName]=selected;
+            foreach(var pending in paused.ManualDownloads) live.SelectedFiles[pending.FileName]=selected;
+            events=new System.Collections.Concurrent.ConcurrentBag<LiveProgressEvent>();
             var done=run();
+            Check(events.Any(e=>e.Title=="Core GAMMA files already applied") && !events.Any(e=>e.Title.StartsWith("Extracting ")),
+                "resume skips core extraction when checkpoint is valid");
+            Check(modDbRequests==3,"manual archives still work after provider pause");
             Check(done.Succeeded && LiveSupport.Complete(root) && coreRequests==4,"manual retry reused all four repository archives");
             Check(File.Exists(selected) && LiveSupport.VerifyLayout(root).StartsWith("DX11"),"manual archive kept and layout verified");
             Check(File.ReadAllText(settings)=="my settings","existing user.ltx survives both passes");
@@ -126,3 +153,4 @@ sealed class LiveFlowTests : HttpMessageHandler
         }
     }
 }
+

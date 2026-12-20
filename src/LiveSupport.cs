@@ -3,6 +3,7 @@ using System.IO;
 using System.IO.Compression;
 using System.Linq;
 using System.Threading;
+using System.Threading.Tasks;
 using System.Collections.Generic;
 using System.Web.Script.Serialization;
 
@@ -58,7 +59,7 @@ static class LiveSupport
         return name;
     }
 
-    public static void ApplyGuns(string source,string target,CancellationToken token)
+    public static void ApplyGuns(string source,string target,CancellationToken token, HashSet<string> files = null)
     {
         int count=0;
         foreach(string file in SevenZip.Files(source).OrderBy(f=>f,StringComparer.Ordinal))
@@ -70,9 +71,83 @@ static class LiveSupport
             var dest=Guard.Child(target,name.Substring(start+1));
             Directory.CreateDirectory(Path.GetDirectoryName(dest));
             File.Copy(file,dest,true);
+            if(files!=null) files.Add(dest);
             count++;
         }
         Guard.Require(count>0,"No Gunslinger gamedata files found.");
+    }
+
+    public static Dictionary<int,string> SafeArchiveNames(List<Mod> mods,Func<Mod,string> name)
+    {
+        var result=mods.ToDictionary(m=>m.Number,name);
+        // Keep valid deduplication for identical source+digest. Never reuse a filename across different identities.
+        foreach(var group in mods.GroupBy(name,StringComparer.OrdinalIgnoreCase))
+        {
+            if(group.Select(m=>m.Source+"|"+(m.Md5??"")).Distinct(StringComparer.Ordinal).Count()<2) continue;
+            foreach(var identity in group.GroupBy(m=>m.Source+"|"+(m.Md5??""),StringComparer.Ordinal))
+            {
+                var first=identity.OrderBy(m=>m.Number).First();
+                string candidate="isolated-mod-"+first.Number+Path.GetExtension(name(first));
+                while(result.Values.Contains(candidate,StringComparer.OrdinalIgnoreCase)) candidate="x-"+candidate;
+                foreach(var m in identity) result[m.Number]=candidate;
+            }
+        }
+        return result;
+    }
+
+    public static bool MatchesArchive(string file,string md5,CancellationToken token)
+    {
+        if(!HasPayload(file)) return false;
+        return String.IsNullOrEmpty(md5) || Guard.Md5Digest(file,token).Equals(md5,StringComparison.OrdinalIgnoreCase);
+    }
+
+    public static void TrackOverlay(HashSet<string> files,string source,string target,bool directoriesOnly,bool includeUserLtx=false)
+    {
+        var paths=directoriesOnly ? Directory.EnumerateDirectories(source).SelectMany(d=>SevenZip.Files(d)) : SevenZip.Files(source);
+        foreach(var file in paths)
+        {
+            string rel=file.Substring(source.Length+1);
+            if(!includeUserLtx && rel.Replace('\\','/').Equals("appdata/user.ltx",StringComparison.OrdinalIgnoreCase)) continue;
+            files.Add(Guard.Child(target,rel));
+        }
+    }
+
+    public sealed class CoreCheckpoint
+    {
+        public string Root {get;set;}
+        public string Stamp {get;set;}
+        public string[] Files {get;set;}
+    }
+
+    public static void SaveCoreCheckpoint(string path,string root,string stamp,HashSet<string> files)
+    {
+        string prefix=Path.GetFullPath(root).TrimEnd(Path.DirectorySeparatorChar)+Path.DirectorySeparatorChar;
+        Guard.Require(files.Count>0 && files.All(f=>Guard.IsInside(f,prefix)),"Invalid core file inventory.");
+        var checkpoint=new CoreCheckpoint {Root=root,Stamp=stamp,Files=files.Select(f=>f.Substring(prefix.Length)).OrderBy(f=>f,StringComparer.OrdinalIgnoreCase).ToArray()};
+        var serializer=new JavaScriptSerializer {MaxJsonLength=Int32.MaxValue};
+        Guard.AtomicWriteAllText(path,serializer.Serialize(checkpoint));
+    }
+
+    // This is a presence checkpoint, not a cryptographic verification of every installed file.
+    public static bool CoreReady(string path,string root,string stamp,CancellationToken token)
+    {
+        if(!File.Exists(path)) return false;
+        try
+        {
+            Guard.Plain(path);
+            var serializer=new JavaScriptSerializer {MaxJsonLength=Int32.MaxValue};
+            var c=serializer.Deserialize<CoreCheckpoint>(File.ReadAllText(path));
+            if(c==null || !String.Equals(c.Root,root,StringComparison.OrdinalIgnoreCase) || c.Stamp!=stamp || c.Files==null || c.Files.Length==0) return false;
+            foreach(var rel in c.Files)
+            {
+                token.ThrowIfCancellationRequested();
+                string file=Guard.Child(root,rel);
+                if(!File.Exists(file) || !Guard.IsInside(file,root)) return false;
+                Guard.Plain(file);
+            }
+            return true;
+        }
+        catch(Exception ex) when (ex is IOException || ex is InvalidDataException || ex is ArgumentException || ex is InvalidOperationException || ex is UnauthorizedAccessException) { return false; }
     }
 
     // Preserve the pinned ordering and extraction instructions even if the API changes.
@@ -158,5 +233,29 @@ static class LiveSupport
         }
         Guard.Require(Guard.Digest(file,CancellationToken.None).Equals("256FECA8E274E5DA655E2A284FABAFD9F554365EB164862089DACD4E8276D282",StringComparison.OrdinalIgnoreCase),"Bundled extractor checksum mismatch.");
         return file;
+    }
+}
+
+
+
+// Access is serialized by the caller. A single 429 or challenge, or three consecutive
+// provider failures, stops further remote requests until the user explicitly retries.
+sealed class ModDbCircuit
+{
+    int failures;
+    DateTime nextRequestUtc;
+    public bool Paused {get;private set;}
+    public string Reason {get;private set;}
+    public async Task PaceAsync(CancellationToken token)
+    {
+        var wait=nextRequestUtc-DateTime.UtcNow;
+        if(wait>TimeSpan.Zero) await Task.Delay(wait,token).ConfigureAwait(false);
+        nextRequestUtc=DateTime.UtcNow.AddSeconds(1);
+    }
+    public void Success() { failures=0; }
+    public void Failure(string reason,bool immediate)
+    {
+        failures++;
+        if(immediate || failures>=3) { Paused=true; Reason=reason; }
     }
 }

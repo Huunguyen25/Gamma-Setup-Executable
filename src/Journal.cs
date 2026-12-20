@@ -145,6 +145,7 @@ sealed class InstallJournal
 
 static class DiagnosticsLog
 {
+    public const int MaxEvents = 5000;
     static readonly Regex SecretPattern = new Regex(
         @"(authorization\s*[:=]\s*(?:bearer|basic|token)\s+)[^\s;,""]+|((?:authorization|bearer|cookie|set-cookie|token|api[_-]?key|password|secret)\s*[:=]\s*)[^\s;,""]+",
         RegexOptions.IgnoreCase);
@@ -171,9 +172,10 @@ static class DiagnosticsLog
         sb.AppendLine("Target Revision: " + Catalog.Revision);
         sb.AppendLine("Install Root: " + Redact(installRoot));
         sb.AppendLine("--- Recent Events ---");
-        foreach (var line in (logLines ?? Enumerable.Empty<string>()).Take(500))
+        foreach (var line in (logLines ?? Enumerable.Empty<string>()).Take(MaxEvents))
             sb.AppendLine(Redact(line));
         Guard.AtomicWriteAllText(outPath, sb.ToString());
         return outPath;
     }
 }
+

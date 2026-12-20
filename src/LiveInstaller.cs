@@ -44,6 +44,19 @@ sealed class LiveInstallOutcome
 
 sealed class LiveInstaller
 {
+    // One network operation at a time against ModDB. Never rotate IPs or bypass challenges.
+    sealed class SourceHttpException : IOException
+    {
+        public readonly int StatusCode;
+        public SourceHttpException(int code, string label) : base("HTTP " + code + " for " + label) { StatusCode = code; }
+    }
+
+    static string FetchFailure(Exception ex)
+    {
+        if (ex is OperationCanceledException) return "Request timed out.";
+        return ex.GetType().Name + ": " + ex.Message;
+    }
+
     readonly string sevenZrPath;
     readonly HttpClient http;
     Cache transfer;
@@ -142,7 +155,7 @@ sealed class LiveInstaller
                         await DownloadToFileAsync(url, destPath, label, stepIndex, expectedSize, token, progress).ConfigureAwait(false);
                         return;
                     }
-                    Guard.Require(resumed || resp.StatusCode == HttpStatusCode.OK, "Server returned " + (int)resp.StatusCode + " for " + label);
+                    if (!resumed && resp.StatusCode != HttpStatusCode.OK) throw new SourceHttpException((int)resp.StatusCode,label);
                     long total = resumed ? range.Length.Value : (resp.Content.Headers.ContentLength ?? -1);
                     if (expectedSize > 0 && total >= 0) Guard.Require(expectedSize == total,"Unexpected file size for "+label);
                     if (!resumed)
@@ -206,7 +219,7 @@ sealed class LiveInstaller
             timeout.CancelAfter(TimeSpan.FromSeconds(45));
             using (var resp = await transfer.SendWithRedirectsAndRetries(url,0,null,timeout.Token).ConfigureAwait(false))
             {
-                Guard.Require(resp.IsSuccessStatusCode, "Server returned " + (int)resp.StatusCode + " for " + url);
+                if (!resp.IsSuccessStatusCode) throw new SourceHttpException((int)resp.StatusCode,url);
                 using (timeout.Token.Register(resp.Dispose))
                 {
                     await resp.Content.LoadIntoBufferAsync(4000000).ConfigureAwait(false);
@@ -324,9 +337,14 @@ sealed class LiveInstaller
             }
             if (!haveValidAnomaly)
             {
-                string pageHtml = "";
-                try { pageHtml = await FetchStringAsync(Catalog.BaseModDbUrl, token).ConfigureAwait(false); } catch { }
-                var res = ModDbResolver.ParseDownloadPage(Catalog.BaseModDbUrl, pageHtml, Catalog.BaseName);
+                SourceResolution res;
+                try { res = ModDbResolver.ParseDownloadPage(Catalog.BaseModDbUrl,
+                    await FetchStringAsync(Catalog.BaseModDbUrl, token).ConfigureAwait(false), Catalog.BaseName); }
+                catch (Exception ex) when (!token.IsCancellationRequested)
+                {
+                    res = new SourceResolution { Status = SourceResolutionStatus.Unavailable, Reason = FetchFailure(ex) };
+                }
+                string failure = res.Status==SourceResolutionStatus.Resolved ? "Anomaly archive checksum did not match." : res.Reason;
                 if (res.Status == SourceResolutionStatus.Resolved)
                 {
                     try
@@ -336,7 +354,7 @@ sealed class LiveInstaller
                         haveValidAnomaly = Guard.Digest(anomalyArchive, token).Equals(Catalog.BaseHash, StringComparison.OrdinalIgnoreCase);
                     }
                     catch (OperationCanceledException) when (token.IsCancellationRequested) { throw; }
-                    catch { haveValidAnomaly = false; }
+                    catch (Exception ex) when (!token.IsCancellationRequested) { haveValidAnomaly = false; failure = FetchFailure(ex); }
                 }
                 if (!haveValidAnomaly)
                 {
@@ -345,7 +363,7 @@ sealed class LiveInstaller
                         Name = "S.T.A.L.K.E.R. Anomaly 1.5.3",
                         FileName = Catalog.BaseName,
                         Url = Catalog.BaseModDbUrl,
-                        Reason = "ModDB requires a quick browser click to start the download."
+                        Reason = failure ?? "Anomaly archive checksum did not match."
                     });
                     outcome.Summary = "Download Anomaly 1.5.3 in your browser, save it to your Downloads folder, then click Install again.";
                     return outcome;
@@ -400,8 +418,17 @@ sealed class LiveInstaller
         }
         string modlistTxt=metadata[Catalog.Order], defaultUserLtx=metadata[Catalog.Defaults];
         var mods=LiveSupport.Resolve(metadata[Catalog.Maker],apiTsv);
+        var coreRepos = new[] { SpecialRepos.StalkerGamma, SpecialRepos.GammaSetup, SpecialRepos.GammaLargeFilesV2, SpecialRepos.TeivazGunslinger };
+        string coreStamp = String.Join("|",coreRepos.Select(r=>r.CommitSha)) + "|" + Catalog.Hashes[Catalog.Maker];
+        string checkpoint = Path.Combine(cacheDir,"live-core-checkpoint.json");
+        if (LiveSupport.CoreReady(checkpoint,installRoot,coreStamp,token))
+            progress(new LiveProgressEvent { StepIndex=3, Title="Core GAMMA files already applied", Detail="Resuming from validated file-presence checkpoint.", Percent=-1 });
+        else
+        {
+        if(File.Exists(checkpoint)) { Guard.Plain(checkpoint); File.Delete(checkpoint); }
+        var coreFiles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         int repoIndex=0;
-        foreach (var repo in new[] { SpecialRepos.StalkerGamma, SpecialRepos.GammaSetup, SpecialRepos.GammaLargeFilesV2, SpecialRepos.TeivazGunslinger })
+        foreach (var repo in coreRepos)
         {
             token.ThrowIfCancellationRequested();
             string repoZip = Path.Combine(dlDir, repo.Repo + "-" + repo.CommitSha.Substring(0, 8) + ".zip");
@@ -421,15 +448,24 @@ sealed class LiveInstaller
                 {
                     CopyDirectory(Path.Combine(repoOut,"m"),modsDir,true,token);
                     CopyDirectory(Path.Combine(repoOut,"p"),anomalyDir,true,token);
+                    LiveSupport.TrackOverlay(coreFiles,Path.Combine(repoOut,"m"),modsDir,false);
+                    LiveSupport.TrackOverlay(coreFiles,Path.Combine(repoOut,"p"),anomalyDir,false);
                 }
                 else if(repo==SpecialRepos.TeivazGunslinger)
                 {
                     var guns=mods.Single(m=>m.Number==312 && m.Name=="Gunslinger Guns for Anomaly");
-                    LiveSupport.ApplyGuns(repoOut,Guard.Child(modsDir,guns.Folder),token);
+                    LiveSupport.ApplyGuns(repoOut,Guard.Child(modsDir,guns.Folder),token,coreFiles);
                 }
-                else SpecialRepos.OverlayDirectory(repoOut,modsDir,true,true,token);
+                else
+                {
+                    SpecialRepos.OverlayDirectory(repoOut,modsDir,true,true,token);
+                    LiveSupport.TrackOverlay(coreFiles,repoOut,modsDir,true,true);
+                }
             }
             finally { if(Directory.Exists(repoOut)) Directory.Delete(repoOut,true); }
+        }
+
+        LiveSupport.SaveCoreCheckpoint(checkpoint,installRoot,coreStamp,coreFiles);
         }
 
         // Step 4: Individual mods (concurrent download + verify + extract)
@@ -450,11 +486,27 @@ sealed class LiveInstaller
         // #2 is the actual theme. Other entries sharing its URL are placeholders.
         var realMods = mods.Where(m => m.Number==2 || m.Source!=Catalog.GammaLargeFilesPlaceholderUrl).ToList();
         int totalMods=realMods.Count;
+        // A filename alone cannot identify an archive across unrelated source URLs.
+        var archiveNames = LiveSupport.SafeArchiveNames(realMods,ArchiveName);
+        var conflicts = realMods.Where(m=>archiveNames[m.Number]!=ArchiveName(m)).ToList();
+        if (conflicts.Count>0)
+            progress(new LiveProgressEvent { StepIndex=4,Title="Archive mapping audit",Detail=conflicts.Count+" entries have conflicting archive identities; using isolated cache names.",Percent=-1 });
+        var provider = new ModDbCircuit();
+        using (var modDbGate = new SemaphoreSlim(1,1))
         using (var gate = new SemaphoreSlim(4, 4))
         {
             var tasks = realMods.Select(async mod =>
             {
                 await gate.WaitAsync(token).ConfigureAwait(false);
+                string result = "Interrupted";
+                string fileName = archiveNames[mod.Number];
+                string identity = mod.Source + "|" + (mod.Md5 ?? "") + "|" + fileName;
+                Action<string> fail = reason =>
+                {
+                    reason = DiagnosticsLog.Redact(reason).Replace('\r',' ').Replace('\n',' ');
+                    result = "Pending: " + reason;
+                    manualQueue.Add(new ManualDownloadItem { Name=mod.Name, FileName=fileName, Url=mod.Page??mod.Source, Reason=reason });
+                };
                 try
                 {
                     token.ThrowIfCancellationRequested();
@@ -462,80 +514,87 @@ sealed class LiveInstaller
                     if (File.Exists(Path.Combine(modFolder,"meta.ini")) && SevenZip.Files(modFolder).Any(f=>!f.EndsWith("meta.ini",StringComparison.OrdinalIgnoreCase)))
                     {
                         Interlocked.Increment(ref skippedCount);
+                        result = "Already present";
                         return;
                     }
 
-                    string fileName = ArchiveName(mod);
                     string localArchive = Path.Combine(dlDir, fileName);
 
-                    var sourceLock=locks.GetOrAdd(mod.Source,key=>new SemaphoreSlim(1,1));
+                    var sourceLock=locks.GetOrAdd(identity,key=>new SemaphoreSlim(1,1));
                     await sourceLock.WaitAsync(token).ConfigureAwait(false);
                     try
                     {
-                    if (!downloadCache.TryGetValue(mod.Source, out _))
+                    if (!downloadCache.TryGetValue(identity, out _))
                     {
                         string selected;
                         if(SelectedFiles.TryGetValue(fileName,out selected))
                         {
-                            Guard.Require(LiveSupport.HasPayload(selected),"Selected file is not a readable archive.");
+                            Guard.Require(LiveSupport.MatchesArchive(selected,mod.Md5,token),"Selected archive is invalid or checksum does not match.");
                             localArchive=selected;
                         }
-                        if (!LiveSupport.HasPayload(localArchive) && !String.IsNullOrEmpty(mod.Md5))
+                        bool cached=LiveSupport.MatchesArchive(localArchive,mod.Md5,token);
+                        // Previously cached ambiguous names are only reusable with a matching published digest.
+                        if(!cached && fileName!=ArchiveName(mod) && !String.IsNullOrEmpty(mod.Md5))
                         {
-                            string manual=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),"Downloads",fileName);
-                            if(LiveSupport.HasPayload(manual) && Guard.Md5Digest(manual,token).Equals(mod.Md5,StringComparison.OrdinalIgnoreCase))
-                                localArchive=manual;
+                            string old=Path.Combine(dlDir,ArchiveName(mod));
+                            if(LiveSupport.MatchesArchive(old,mod.Md5,token)) { localArchive=old; cached=true; }
                         }
-                        if (!LiveSupport.HasPayload(localArchive))
+                        if (!cached && !String.IsNullOrEmpty(mod.Md5))
                         {
-                            string downloadUrl = mod.Source;
-                            if (mod.Provider == ModProvider.ModDb)
-                            {
-                                string html = "";
-                                try { html = await FetchStringAsync(mod.Source, token).ConfigureAwait(false); } catch { }
-                                var res = ModDbResolver.ParseDownloadPage(mod.Source, html, fileName);
-                                if (res.Status != SourceResolutionStatus.Resolved)
-                                {
-                                    manualQueue.Add(new ManualDownloadItem
-                                    {
-                                        Name = mod.Name,
-                                        FileName = fileName,
-                                        Url = mod.Page ?? mod.Source,
-                                        Reason = res.Reason
-                                    });
-                                    return;
-                                }
-                                downloadUrl = res.DirectDownloadUrl;
-                            }
+                            string manual=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),"Downloads",ArchiveName(mod));
+                            if(LiveSupport.MatchesArchive(manual,mod.Md5,token)) { localArchive=manual; cached=true; }
+                        }
+                        if (!cached)
+                        {
+                            bool isModDb=mod.Provider==ModProvider.ModDb;
+                            if (isModDb) await modDbGate.WaitAsync(token).ConfigureAwait(false);
                             try
                             {
-                                await DownloadToFileAsync(downloadUrl, localArchive, mod.Name, 4, -1, token, null).ConfigureAwait(false);
-                            }
-                            catch (OperationCanceledException) when (token.IsCancellationRequested) { throw; }
-                            catch (Exception ex)
-                            {
-                                manualQueue.Add(new ManualDownloadItem
+                                if (isModDb && provider.Paused)
                                 {
-                                    Name = mod.Name,
-                                    FileName = fileName,
-                                    Url = mod.Page ?? mod.Source,
-                                    Reason = ex.Message
-                                });
+                                    fail("ModDB paused for this attempt: " + provider.Reason + ". Retry later; existing archives can still be used.");
+                                    return;
+                                }
+                                string downloadUrl = mod.Source;
+                                if (isModDb)
+                                {
+                                    await provider.PaceAsync(token).ConfigureAwait(false);
+                                    var html = await FetchStringAsync(mod.Source,token).ConfigureAwait(false);
+                                    var res = ModDbResolver.ParseDownloadPage(mod.Source,html,ArchiveName(mod));
+                                    if (res.Status != SourceResolutionStatus.Resolved)
+                                    {
+                                        provider.Failure(res.Reason,res.Status==SourceResolutionStatus.RateLimited ||
+                                            res.Reason.IndexOf("verification challenge",StringComparison.OrdinalIgnoreCase)>=0);
+                                        fail(res.Reason);
+                                        return;
+                                    }
+                                    downloadUrl = res.DirectDownloadUrl;
+                                }
+                                await DownloadToFileAsync(downloadUrl,localArchive,mod.Name,4,-1,token,null).ConfigureAwait(false);
+                                if (isModDb) provider.Success();
+                            }
+                            catch (Exception ex) when (!token.IsCancellationRequested)
+                            {
+                                string reason=FetchFailure(ex);
+                                var status=ex as SourceHttpException;
+                                if(isModDb) provider.Failure(reason,(status!=null && status.StatusCode==429) || reason.IndexOf("Server requested a longer wait",StringComparison.OrdinalIgnoreCase)>=0);
+                                fail(reason);
                                 return;
                             }
+                            finally { if(isModDb) modDbGate.Release(); }
                         }
-                        downloadCache[mod.Source] = localArchive;
+                        downloadCache[identity] = localArchive;
                     }
 
                     }
                     finally { sourceLock.Release(); }
-                    string archiveToUse = downloadCache[mod.Source];
+                    string archiveToUse = downloadCache[identity];
                     if(!String.IsNullOrEmpty(mod.Md5))
                         Guard.Require(Guard.Md5Digest(archiveToUse,token).Equals(mod.Md5,StringComparison.OrdinalIgnoreCase),"Checksum mismatch: "+fileName);
                     var kind = SevenZip.DetectKind(archiveToUse);
                     if (kind == ArchiveKind.Rar && !extractor.HasFullExtractor)
                     {
-                        manualQueue.Add(new ManualDownloadItem { Name = mod.Name, FileName = fileName, Url = mod.Page ?? mod.Source, Reason = "Needs 7-Zip (7-zip.org) for .rar extraction." });
+                        fail("Needs 7-Zip (7-zip.org) for .rar extraction.");
                         return;
                     }
 
@@ -561,6 +620,7 @@ sealed class LiveInstaller
                         }
                         else Directory.Move(prepared,modFolder);
                         Interlocked.Increment(ref installedCount);
+                        result = "Installed";
                     }
                     finally
                     {
@@ -570,7 +630,7 @@ sealed class LiveInstaller
                 }
                 catch (Exception ex) when (!token.IsCancellationRequested && (ex is InvalidDataException || ex is IOException || ex is OperationCanceledException))
                 {
-                    manualQueue.Add(new ManualDownloadItem { Name=mod.Name, FileName=ArchiveName(mod), Url=mod.Page??mod.Source, Reason=ex.Message });
+                    fail(FetchFailure(ex));
                 }
                 finally
                 {
@@ -578,8 +638,9 @@ sealed class LiveInstaller
                     progress(new LiveProgressEvent
                     {
                         StepIndex = 4,
-                        Title = "Installing mods (" + cur + " / " + totalMods + ")",
-                        Detail = mod.Name,
+                        Title = "Processed " + cur + " / " + totalMods + " mods",
+                        Detail = result + " — " + mod.Name + " | Installed " + Volatile.Read(ref installedCount) +
+                            ", already present " + Volatile.Read(ref skippedCount) + ", pending " + manualQueue.Count,
                         Percent = Math.Min(100, (cur * 100) / Math.Max(1, totalMods))
                     });
                     gate.Release();
@@ -598,9 +659,14 @@ sealed class LiveInstaller
             var pending=Path.Combine(cacheDir,"pending-downloads.txt");
             Guard.AtomicWriteAllText(pending,String.Join(Environment.NewLine,outcome.ManualDownloads.Select(m=>
                 m.Name+" | "+m.FileName+" | "+m.Reason+" | "+m.Url)));
-            outcome.Summary=manualQueue.Count+" items need attention. Save each archive under its listed filename in the downloads folder, then retry.";
+            outcome.Summary=installedCount+" installed, "+skippedCount+" already present, "+manualQueue.Count+" pending."+
+                (provider.Paused ? " ModDB paused: "+provider.Reason : "")+
+                " Retry later or provide verified archives.";
+            progress(new LiveProgressEvent { StepIndex=4,Title="Setup paused",Detail=outcome.Summary,Percent=-1 });
             return outcome;
         }
+        string oldPending=Path.Combine(cacheDir,"pending-downloads.txt");
+        if(File.Exists(oldPending)) { Guard.Plain(oldPending); File.Delete(oldPending); }
         var missing=LiveSupport.MissingEnabled(modlistTxt,modsDir);
         if(missing.Length!=0)
         {
@@ -664,3 +730,4 @@ sealed class LiveInstaller
         }
     }
 }
+

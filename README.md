@@ -23,6 +23,16 @@ If an older build reports "Suspicious compression ratio in ZIP entry" for a DDS 
 
 For a step 3 path error on the old build, run the updated executable against the same root. It removes the GitHub revision wrapper before checking Windows path length. The final game paths must still fit Windows and MO2 limits. A corrupted repository ZIP is replaced after successful download, with the previous copy kept alongside it. Check pending-downloads.txt or missing-mods.txt in the cache when setup pauses. The Offline option applies to source review only.
 
+### Individual mod downloads and resume
+
+ModDB requests are serialized and paced. HTTP failures are recorded in the pending list; a rate limit, browser challenge or three consecutive provider failures pauses further ModDB requests for that attempt. GitHub downloads and local/verified cache archives can continue. Retry later rather than repeatedly hitting a throttled provider. The installer does not bypass browser verification or change IP addresses.
+
+The step 4 count is now **processed**, with separate installed, already-present and pending counts. Conflicting filenames from distinct source/digest identities use separate local archive names; this prevents accidental cross-source cache reuse but does not establish the correctness of upstream metadata. Published MD5 is checked when provided. A checksum mismatch in an existing archive triggers reacquisition; unverified archives are not authenticated by local hashing alone.
+
+Once all four core repository overlays finish, a single revision- and root-bound file-presence checkpoint is saved in the cache; retries with all listed files present skip core extraction. Missing files or a changed revision cause core replay. This is not full file-integrity repair. Existing older installations perform one core replay to establish the checkpoint.
+
+Diagnostics remain in memory (up to 5,000 events); use Export logs directly on the paused screen or in Maintenance to write a report. No continuous diagnostic disk writes occur.
+
 ## Build and test
 
 CI pins SDK 10.0.100. The runtime target is .NET Framework 4.8. Run these commands from PowerShell in the repository root.
@@ -40,3 +50,4 @@ The executable embeds the checksum-checked reduced 7zr extractor. The test suite
 - The MO2 archive size is checked but no trusted upstream SHA-256 is pinned. Some mod sources also lack a published digest. A locally computed hash cannot establish authenticity.
 - The pinned profile and maker list control ordering. Only matching API records enrich archive metadata. Hosts can change, throttle, or require manual interaction. Unresolved enabled mod folders prevent completion.
 - The four core repositories and overlay order, special mod variants, real RAR archives, MO2 first launch and the game main menu still require authorized live validation. Maintenance functions for receipt-based installs are not all integrated with the live wizard.
+
