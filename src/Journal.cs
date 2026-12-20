@@ -179,3 +179,59 @@ static class DiagnosticsLog
     }
 }
 
+
+// Separate from the legacy receipt-based journal: snapshots are advisory and written in batches.
+sealed class LiveResumeJournal
+{
+    public sealed class Snapshot
+    {
+        public string Root {get;set;}
+        public string Revision {get;set;}
+        public Dictionary<string,string> States {get;set;}
+    }
+    readonly object gate=new object();
+    readonly string path;
+    readonly Snapshot data;
+    DateTime lastSave=DateTime.UtcNow;
+    bool dirty;
+    public string Warning {get;private set;}
+    public LiveResumeJournal(string path,string root,string revision)
+    {
+        this.path=path;
+        data=new Snapshot{Root=root,Revision=revision,States=new Dictionary<string,string>(StringComparer.Ordinal)};
+        if(!File.Exists(path)) return;
+        try
+        {
+            Guard.Plain(path);
+            var old=new JavaScriptSerializer{MaxJsonLength=32000000}.Deserialize<Snapshot>(File.ReadAllText(path));
+            if(old!=null && old.Root==root && old.Revision==revision && old.States!=null) data=old;
+        }
+        catch(Exception ex) when(ex is IOException || ex is ArgumentException || ex is InvalidOperationException || ex is UnauthorizedAccessException)
+        { Warning="Resume checkpoint could not be read; inspecting existing files."; }
+    }
+    public string Get(string key)
+    {
+        lock(gate) { string state; return data.States.TryGetValue(key,out state)?state:null; }
+    }
+    public void Set(string key,string state)
+    {
+        lock(gate)
+        {
+            data.States[key]=state; dirty=true;
+            if(DateTime.UtcNow-lastSave>=TimeSpan.FromSeconds(30)) Save();
+        }
+    }
+    public void Flush() { lock(gate) Save(); }
+    void Save()
+    {
+        if(!dirty) return;
+        lastSave=DateTime.UtcNow;
+        try
+        {
+            Guard.AtomicWriteAllText(path,new JavaScriptSerializer{MaxJsonLength=32000000}.Serialize(data));
+            dirty=false;
+        }
+        catch(Exception ex) when(ex is IOException || ex is UnauthorizedAccessException)
+        { Warning="Resume checkpoint could not be saved; existing archives and files are preserved."; }
+    }
+}

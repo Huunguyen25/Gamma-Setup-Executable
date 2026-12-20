@@ -36,6 +36,34 @@ static class ModDbResolver
         @"href\s*=\s*[""'](https://(?:www\.)?moddb\.com/downloads/mirror/[^""']+|/downloads/mirror/[^""']+)[""']",
         RegexOptions.IgnoreCase);
 
+    static readonly Regex ScriptLinkPattern = new Regex(
+        @"window\.location\.href\s*=\s*[""'](https://(?:www\.)?moddb\.com/downloads/mirror/[^""']+|/downloads/mirror/[^""']+)[""']",
+        RegexOptions.IgnoreCase);
+
+    public static bool IsChallenge(string html) { return !String.IsNullOrEmpty(html) && ChallengePattern.IsMatch(html); }
+
+    // Accept only actual provider-advertised links for the same download ID.
+    public static List<string> AdvertisedMirrors(string html,string original)
+    {
+        var result=new List<string>();
+        Uri seed;
+        if(!Uri.TryCreate(original,UriKind.Absolute,out seed)) return result;
+        var identity=seed.AbsolutePath.Split('/');
+        foreach(var match in ScriptLinkPattern.Matches(html??"").Cast<Match>().Concat(MirrorLinkPattern.Matches(html??"").Cast<Match>()))
+        {
+            Uri candidate;
+            if(!Uri.TryCreate(new Uri("https://www.moddb.com"),System.Net.WebUtility.HtmlDecode(match.Groups[1].Value),out candidate)) continue;
+            var parts=candidate.AbsolutePath.Split('/');
+            if(candidate.Scheme!="https" || !candidate.IsDefaultPort || candidate.UserInfo.Length!=0 ||
+                !(candidate.Host=="www.moddb.com" || candidate.Host=="moddb.com") ||
+                identity.Length<5 || parts.Length<5 || parts[3]!=identity[3] ||
+                !candidate.AbsolutePath.StartsWith("/downloads/mirror/",StringComparison.OrdinalIgnoreCase)) continue;
+            if(!result.Contains(candidate.AbsoluteUri)) result.Add(candidate.AbsoluteUri);
+        }
+        if(!result.Contains(original)) result.Insert(0,original);
+        return result;
+    }
+
     // Inspects ModDB HTML safely without attempting to bypass challenges or bot protection.
     public static SourceResolution ParseDownloadPage(string pageUrl, string html, string expectedArchiveName)
     {
@@ -52,7 +80,7 @@ static class ModDbResolver
             };
         }
 
-        if (ChallengePattern.IsMatch(html))
+        if (IsChallenge(html))
         {
             return new SourceResolution
             {
@@ -64,7 +92,8 @@ static class ModDbResolver
             };
         }
 
-        var match = MirrorLinkPattern.Match(html);
+        var match = ScriptLinkPattern.Match(html);
+        if(!match.Success) match = MirrorLinkPattern.Match(html);
         if (!match.Success)
         {
             return new SourceResolution
@@ -77,7 +106,7 @@ static class ModDbResolver
             };
         }
 
-        string raw = match.Groups[1].Value;
+        string raw = System.Net.WebUtility.HtmlDecode(match.Groups[1].Value);
         Uri resolved = raw.StartsWith("/")
             ? new Uri(new Uri("https://www.moddb.com"), raw)
             : new Uri(raw);

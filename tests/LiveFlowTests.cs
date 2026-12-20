@@ -120,7 +120,7 @@ sealed class LiveFlowTests : HttpMessageHandler
             Check(File.Exists(Guard.Child(root,"GAMMA/mods/"+camp)),"long GitHub path installed without wrapper");
             Check(new FileInfo(Guard.Child(root,"GAMMA/mods/"+texture)).Length==2*1024*1024,"step 3 high-ratio texture installed");
             Check(paused.ManualCount==5 && !paused.Succeeded && !LiveSupport.Complete(root),"blocked downloads never signal success");
-            Check(modDbRequests==3 && paused.ManualDownloads.Count(m=>m.Reason.StartsWith("ModDB paused"))==1,
+            Check(modDbRequests==3 && paused.ManualDownloads.Count(m=>m.Deferred)==1,
                 "provider pauses after three HTTP failures and defers remaining requests");
             Check(paused.ManualDownloads.Count(m=>m.Reason.Contains("HTTP 403"))==5,
                 "actual HTTP status preserved instead of empty response");

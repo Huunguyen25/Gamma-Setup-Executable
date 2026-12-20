@@ -179,18 +179,21 @@ static class LiveSupport
             byte[] b=new byte[8];
             if(input.Read(b,0,b.Length)<8) return false;
             var prefix=BitConverter.ToString(b);
-            if(prefix.StartsWith("50-4B-03-04"))
-            {
-                try
-                {
-                    input.Position=0;
-                    using(var zip=new ZipArchive(input,ZipArchiveMode.Read,true)) return zip.Entries.Count>0;
-                }
-                catch(InvalidDataException) { return false; }
-            }
+            if(prefix.StartsWith("50-4B-03-04")) return HasZipPayload(input);
             return prefix.StartsWith("37-7A-BC-AF-27-1C") ||
                 prefix.StartsWith("52-61-72-21-1A-07");
         }
+    }
+
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+    static bool HasZipPayload(Stream input)
+    {
+        try
+        {
+            input.Position=0;
+            using(var zip=new ZipArchive(input,ZipArchiveMode.Read,true)) return zip.Entries.Count>0;
+        }
+        catch(InvalidDataException) { return false; }
     }
 
     public static void PublishDownload(string part,string target)
@@ -244,6 +247,16 @@ sealed class ModDbCircuit
 {
     int failures;
     DateTime nextRequestUtc;
+    readonly string cooldownPath;
+    public ModDbCircuit(string cooldownPath=null)
+    {
+        this.cooldownPath=cooldownPath;
+        if(String.IsNullOrEmpty(cooldownPath) || !File.Exists(cooldownPath)) return;
+        DateTime until;
+        Guard.Plain(cooldownPath);
+        if(DateTime.TryParse(File.ReadAllText(cooldownPath),null,System.Globalization.DateTimeStyles.RoundtripKind,out until) && until.ToUniversalTime()>DateTime.UtcNow)
+        { Paused=true; Reason="Provider cooldown until "+until.ToUniversalTime().ToString("u"); }
+    }
     public bool Paused {get;private set;}
     public string Reason {get;private set;}
     public async Task PaceAsync(CancellationToken token)
@@ -253,6 +266,24 @@ sealed class ModDbCircuit
         nextRequestUtc=DateTime.UtcNow.AddSeconds(1);
     }
     public void Success() { failures=0; }
+    public void Block(SourceHttpException failure)
+    {
+        TimeSpan wait=failure.RetryAfter??TimeSpan.FromMinutes(1);
+        if(wait<TimeSpan.Zero) wait=TimeSpan.Zero;
+        if(failure.Kind==DownloadFailureKind.RateLimited || failure.RetryAfter.HasValue)
+        {
+            // Store the provider's cooldown across resume clicks. This is one small write per restriction.
+            DateTime until=DateTime.UtcNow.Add(wait>TimeSpan.FromDays(365)?TimeSpan.FromDays(365):wait);
+            Paused=true; Reason=failure.Message+"; retry after "+until.ToString("u");
+            if(!String.IsNullOrEmpty(cooldownPath))
+            {
+                try { Guard.AtomicWriteAllText(cooldownPath,until.ToString("o")); }
+                catch(IOException) { Reason+=" (could not save cooldown)"; }
+                catch(UnauthorizedAccessException) { Reason+=" (could not save cooldown)"; }
+            }
+        }
+        else Failure(failure.Message,true);
+    }
     public void Failure(string reason,bool immediate)
     {
         failures++;

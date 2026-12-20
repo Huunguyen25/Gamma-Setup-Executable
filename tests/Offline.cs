@@ -54,6 +54,7 @@ class Offline
     {
         HttpFixtures.Run(root);
         HttpResilienceTests.Run(root);
+        ModDbRecoveryTests.Run(root);
         ArchiveTests.Run(root, tool);
         LiveFlowTests.Run(tool);
         ConfigAndRepairTests.Run(root);

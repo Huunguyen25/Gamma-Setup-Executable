@@ -25,7 +25,11 @@ For a step 3 path error on the old build, run the updated executable against the
 
 ### Individual mod downloads and resume
 
-ModDB requests are serialized and paced. HTTP failures are recorded in the pending list; a rate limit, browser challenge or three consecutive provider failures pauses further ModDB requests for that attempt. GitHub downloads and local/verified cache archives can continue. Retry later rather than repeatedly hitting a throttled provider. The installer does not bypass browser verification or change IP addresses.
+ModDB requests are serialized and paced. Ordinary mirror failures refresh the advertised mirror list and retry within a bounded budget; transient failures receive one final pass after the main queue. A browser challenge or three consecutive forbidden responses pause ModDB, while a server-provided cooldown is saved across resume clicks. GitHub downloads and local/verified cache archives can continue. The pending list distinguishes failed requests from deferred work. The installer does not bypass browser verification or change IP addresses.
+
+Published archive checksums allow partial downloads to resume on another authorized mirror; the entire archive is checked before promotion. Without a checksum, the original URL and a strong ETag must match. The live resume checkpoint is updated at most every 30 seconds and on graceful exit from the mod phase, not for every progress event. Existing archives and mod folders remain the recovery source of truth; older installs without a checkpoint still use the legacy file-presence check.
+
+Download recovery architecture was informed by the public `FaithBeam/stalker-gamma-cli` project and HTTP standards; this implementation is independent and does not bundle or link its code.
 
 The step 4 count is now **processed**, with separate installed, already-present and pending counts. Conflicting filenames from distinct source/digest identities use separate local archive names; this prevents accidental cross-source cache reuse but does not establish the correctness of upstream metadata. Published MD5 is checked when provided. A checksum mismatch in an existing archive triggers reacquisition; unverified archives are not authenticated by local hashing alone.
 

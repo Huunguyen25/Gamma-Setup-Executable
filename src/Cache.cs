@@ -350,7 +350,7 @@ sealed class Cache
         Guard.Require(options.AllowedHosts.Contains(uri.Host), "Unauthorized download host: " + uri.Host);
     }
 
-    internal async Task<HttpResponseMessage> SendWithRedirectsAndRetries(string url, long resumeFrom, PartialMeta prevMeta, CancellationToken token)
+    internal async Task<HttpResponseMessage> SendWithRedirectsAndRetries(string url, long resumeFrom, PartialMeta prevMeta, CancellationToken token, bool singleAttempt = false)
     {
         string currentUrl = url;
         int redirects = 0;
@@ -394,7 +394,7 @@ sealed class Cache
                     }
                 }
 
-                if (attempt >= options.MaxRetries || !(code == 408 || code == 429 || code == 500 || code == 502 || code == 503 || code == 504))
+                if (singleAttempt || attempt >= options.MaxRetries || !(code == 408 || code == 429 || code == 500 || code == 502 || code == 503 || code == 504))
                     return response;
 
                 using (response)
@@ -409,7 +409,7 @@ sealed class Cache
                     }
                 }
             }
-            catch (HttpRequestException) when (attempt < options.MaxRetries) { }
+            catch (HttpRequestException) when (!singleAttempt && attempt < options.MaxRetries) { }
             await Task.Delay(delay, token).ConfigureAwait(false);
         }
     }
