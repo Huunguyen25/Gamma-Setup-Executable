@@ -29,15 +29,23 @@ static class StandardTests
             !packages[1].Accepts(new string('0',64)),"RC3 alternate published checksum retained");
         StandardSetup.MarkStandardRoot(root);
         Check(Directory.Exists(LiveSupport.DownloadsDir(root)),"Standard creates shared cache even for local packages");
-        Check(LiveSupport.ChooseRoot(root)==root && LiveSupport.ChooseRoot(LiveSupport.CacheDir(root))==root && LiveSupport.ChooseRoot(LiveSupport.DownloadsDir(root))==root,"interrupted legacy install and cache selection resume in place");
+        Check(LiveSupport.ChooseRoot(root)==Path.Combine(root,"STALKER"),"existing markers cannot hijack fresh parent selection");
+        Check(LiveSupport.ChooseRoot(root,true)==root && LiveSupport.ChooseRoot(LiveSupport.CacheDir(root),true)==root && LiveSupport.ChooseRoot(LiveSupport.DownloadsDir(root),true)==root,"explicit legacy resume preserves original location");
+        Check(LiveSupport.ChooseRoot(volume)==Path.Combine(volume,"STALKER"),"drive selection remains independent of prior installation");
+        Reject(()=>LiveSupport.ChooseRoot(fresh,true),"legacy option requires an existing install");
+        string modern=Directory.CreateDirectory(Path.Combine(parent,"modern","STALKER")).FullName;
+        Check(LiveSupport.ChooseRoot(modern)==modern && LiveSupport.ChooseRoot(LiveSupport.DownloadsDir(modern))==modern,"modern root and cache child resolve without nesting");
         string legacy=Directory.CreateDirectory(Path.Combine(parent,"old-standard")).FullName;
         string oldCache=Directory.CreateDirectory(LiveSupport.LegacyStandardCache(legacy)).FullName;
         string oldArchive=Path.Combine(oldCache,"GAMMA RC3.7z");
         File.WriteAllText(oldArchive,"original archive");
-        Check(packages[1].Detect(legacy)==oldArchive && LiveSupport.ChooseRoot(legacy)==legacy,"legacy Standard cache remains reusable");
+        Check(packages[1].Detect(legacy)==oldArchive && LiveSupport.ChooseRoot(legacy,true)==legacy,"legacy Standard cache remains reusable");
         string newArchive=Path.Combine(Directory.CreateDirectory(LiveSupport.DownloadsDir(legacy)).FullName,packages[1].FileName);
         File.WriteAllText(newArchive,"new archive");
         Check(packages[1].Detect(legacy)==newArchive && File.Exists(oldArchive),"new shared cache takes priority without removing legacy archive");
+        Check(LiveSupport.ChooseRoot(legacy)==Path.Combine(legacy,"STALKER"),"stale legacy archive cache never overrides fresh destination");
+        try { LiveSupport.RequireNotNested(Path.Combine(LiveSupport.DownloadsDir(legacy),"STALKER")); throw new Exception("nested cache installation accepted"); }
+        catch(IOException) { Console.WriteLine("PASS nested cache installation rejected"); }
         Reject(()=>StandardSetup.RequireIndependentRoot(root),"Standard root protected from Advanced install");
         string other=Directory.CreateDirectory(Path.Combine(parent,"advanced-mode")).FullName;
         File.WriteAllText(Path.Combine(other,"install-live.json"),"{}");

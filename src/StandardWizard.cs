@@ -30,6 +30,33 @@ static class Boot
             return m.ToArray();
         }
     }
+    static readonly object ToolLock = new object();
+    static bool extractorReady, loaderReady;
+    internal static string Extractor()
+    {
+        lock(ToolLock)
+        {
+            if(!extractorReady)
+            {
+                Directory.CreateDirectory(Temp);
+                string file=Path.Combine(Temp,"7zr.exe");
+                File.WriteAllBytes(file,Read("7zr.exe"));
+                Guard.Require(Guard.Digest(file,CancellationToken.None).Equals("256FECA8E274E5DA655E2A284FABAFD9F554365EB164862089DACD4E8276D282",StringComparison.OrdinalIgnoreCase),"Bundled extractor checksum mismatch.");
+                extractorReady=true;
+            }
+            return Path.Combine(Temp,"7zr.exe");
+        }
+    }
+    internal static void PrepareBrowser()
+    {
+        lock(ToolLock)
+        {
+            if(loaderReady) return;
+            Directory.CreateDirectory(Temp);
+            File.WriteAllBytes(Path.Combine(Temp,"WebView2Loader.dll"),Read("WebView2Loader.dll"));
+            loaderReady=true;
+        }
+    }
     internal static void Run()
     {
         AppDomain.CurrentDomain.AssemblyResolve += (o, e) =>
@@ -40,16 +67,9 @@ static class Boot
         Application.EnableVisualStyles();
         Application.SetCompatibleTextRenderingDefault(false);
         ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12;
-        Directory.CreateDirectory(Temp);
-        try
-        {
-            foreach (string n in new[] { "7zr.exe", "WebView2Loader.dll" })
-                File.WriteAllBytes(Path.Combine(Temp, n), Read(n));
-            Guard.Require(Guard.Digest(Path.Combine(Temp,"7zr.exe"),CancellationToken.None).Equals("256FECA8E274E5DA655E2A284FABAFD9F554365EB164862089DACD4E8276D282",StringComparison.OrdinalIgnoreCase),"Bundled extractor checksum mismatch.");
-            Application.Run(new Wizard());
-        }
+        try { using(var window=new SetupWindow()) Application.Run(window); }
         catch (Exception e) { MessageBox.Show(e.Message, "GAMMA Setup"); }
-        finally { try { Directory.Delete(Temp, true); } catch (IOException) { } catch (UnauthorizedAccessException) { } }
+        finally { try { if(Directory.Exists(Temp)) Directory.Delete(Temp,true); } catch(IOException) {} catch(UnauthorizedAccessException) {} }
     }
 }
 class Package
@@ -118,8 +138,9 @@ class Sources
     public string[] Links = { "https://www.moddb.com/mods/stalker-anomaly/downloads/stalker-anomaly-153", "https://www.mediafire.com/folder/agyul0e6fbban/STALKER_GAMMA", "https://gofile.io/d/Y8NnGS", "https://mega.nz/folder/xeUC3TJa#D2tWBrPrKi64Kq_S4CCYrg" };
     public string MediaPage;
     public bool Changed;
-    public string Status = "Checking the GitHub guide…";
-    static readonly HttpClient http = new HttpClient { Timeout = TimeSpan.FromSeconds(10), MaxResponseContentBufferSize = 2000000 };
+    public string Status = "Mirror links checked during archive review";
+    static readonly Lazy<HttpClient> client = new Lazy<HttpClient>(() => new HttpClient { Timeout = TimeSpan.FromSeconds(10), MaxResponseContentBufferSize = 2000000 });
+    static HttpClient http => client.Value;
     public int Parse(string md)
     {
         string[] patterns = { @"www\.moddb\.com/mods/stalker-anomaly/downloads/[\w-]+", @"www\.mediafire\.com/folder/[\w-]+(?:/[\w-]+)?", @"gofile\.io/d/[\w-]+", @"mega\.nz/folder/[\w-]+#[\w-]+" };
@@ -255,7 +276,7 @@ static class Install
             try
             {
                 report("Extracting " + p.Name, 0);
-                var si = new ProcessStartInfo(Path.Combine(Boot.Temp, "7zr.exe"), "x \"" + source + "\" -o\"" + stage + "\" -aos -bsp1 -bso0 -bse0")
+                var si = new ProcessStartInfo(Boot.Extractor(), "x \"" + source + "\" -o\"" + stage + "\" -aos -bsp1 -bso0 -bse0")
                 {
                     UseShellExecute = false,
                     CreateNoWindow = true,
@@ -324,6 +345,7 @@ class MirrorWindow : Form
             {
                 if (!loaderSet)
                 {
+                    Boot.PrepareBrowser();
                     CoreWebView2Environment.SetLoaderDllFolderPath(Boot.Temp);
                     loaderSet = true;
                 }
@@ -412,13 +434,14 @@ class Meter : Control
             e.Graphics.FillRectangle(b, 0, 0, Width * Value / 100, Height);
     }
 }
-class Wizard : Form
+class Wizard : SetupView
 {
     public static readonly Color Bg = Color.FromArgb(20, 25, 26), Gold = Color.FromArgb(245, 191, 77), Card = Color.FromArgb(33, 40, 41), Muted = Color.FromArgb(171, 186, 184), Mint = Color.FromArgb(136, 214, 173);
     readonly Package[] packs = Package.All();
     readonly Sources sources = new Sources();
-    readonly Panel body = new Panel { Location = new Point(38, 122), Size = new Size(694, 355) };
+    readonly Panel body = new BufferedPanel { Location = new Point(38, 122), Size = new Size(694, 355) };
     readonly TextBox path = new TextBox { Text = Path.Combine(@"C:\Games",LiveSupport.ParentFolder), BackColor = Card, ForeColor = Color.White, BorderStyle = BorderStyle.None, Font = new Font("Segoe UI", 12) };
+    readonly CheckBox legacy = new CheckBox { Text = "Resume older installation (use its original folder)", ForeColor = Color.White };
     readonly CheckBox cleanup = new CheckBox { Checked = false, Text = "Remove archives downloaded by this installer after successful extraction", ForeColor = Color.White };
     readonly string[] hosts = { "MediaFire", "Gofile", "MEGA" };
     readonly Button back, next;
@@ -427,16 +450,12 @@ class Wizard : Form
     CancellationTokenSource stop;
     bool locked;
     Task loading;
+    readonly bool refreshSources;
     int mirror = 1;
     public Wizard(bool refreshOnShow = true)
     {
-        Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath);
-        Text = "GAMMA Setup";
-        AutoScaleMode = AutoScaleMode.None;
-        ClientSize = new Size(770, 565);
-        FormBorderStyle = FormBorderStyle.FixedSingle;
-        MaximizeBox = false;
-        StartPosition = FormStartPosition.CenterScreen;
+        refreshSources = refreshOnShow;
+        SuspendLayout();
         BackColor = Bg;
         ForeColor = Color.White;
         Font = new Font("Segoe UI", 10);
@@ -446,18 +465,18 @@ class Wizard : Form
         step = LabelAt(this, "", 414, 33, 316, 32, 10, Gold, true);
         step.TextAlign = ContentAlignment.MiddleRight;
         Controls.Add(body);
-        footer = LabelAt(this, sources.Status, 38, 499, 335, 40, 9, Muted);
+        footer = LabelAt(this, sources.Status, 38, 499, 303, 40, 9, Muted);
         footer.Cursor = Cursors.Hand;
         footer.Click += (o, e) => Open(Sources.Wiki);
-        back = ButtonAt(this, "Cancel", 386, 496, 112, 46, () => { if (stop != null) { stop.Cancel(); back.Enabled = false; } else if (page == 1 || page == 2) LocationPage(); else Close(); });
+        back = ButtonAt(this, "Cancel", 352, 496, 146, 46, () => { if (stop != null) { stop.Cancel(); back.Enabled = false; } else if (page == 1 || page == 2) LocationPage(); else SwitchMode(); });
         next = ButtonAt(this, "Continue", 512, 496, 220, 46, async () => { try { await Advance(); } catch (Exception ex) { Info(ex.Message); } }, true);
 
-        path.TextChanged += (o, e) => { foreach(var p in packs) { p.Selected=null;p.ForceDownload=false; } UpdatePath(); };
-        path.Validated += (o,e) => { try { path.Text=global::Install.ResolveLocation(path.Text); } catch { } };
-        FormClosing += (o, e) => { if (stop != null) { e.Cancel = true; stop.Cancel(); } };
-        if (refreshOnShow)
-            Shown += async (o, e) => { loading = sources.Refresh(); await loading; if (!IsDisposed) footer.Text = sources.Status; };
+        path.TextChanged += (o, e) => LocationChanged();
+        legacy.CheckedChanged += (o,e) => LocationChanged();
+        VisibleChanged += (o,e) => { if(Visible && page==0) UpdatePath(true); };
+        HandleCreated += (o,e) => { if(Visible && page==0) UpdatePath(); };
         LocationPage();
+        ResumeLayout(false);
     }
     protected override void OnPaint(PaintEventArgs e)
     {
@@ -514,56 +533,105 @@ class Wizard : Form
     }
     void StartPage(int n, string name, string title, string action)
     {
-        body.Controls.Clear();
+        CancelLocationCheck();
+        ClearPage(body,path,legacy,cleanup);
         page = n;
         step.Text = "0" + (n + 1) + "    /    " + name;
         next.Text = action;
-        back.Text = n == 1 ? "Back" : n == 2 ? "Stop" : "Close";
+        back.Text = n == 1 ? "Back" : n == 2 ? "Stop" : "Advanced mode";
         back.Enabled = true;
         next.Enabled = true;
         Invalidate();
         LabelAt(body, title, 0, 0, 690, 46, 21, Color.White, true);
     }
     Label preview;
+    public override string LocationText => path.Text;
+    public override bool LegacySelection => legacy.Checked;
+    public override void SetLocation(string input, bool useLegacy)
+    {
+        if(path.Text!=input) path.Text=input;
+        if(legacy.Checked!=useLegacy) legacy.Checked=useLegacy;
+    }
+    public override bool AllowClose()
+    {
+        if(stop!=null) { stop.Cancel(); return false; }
+        return !locked;
+    }
+    string ResolvePath() => global::Install.ResolveLocation(path.Text,legacy.Checked);
+    void LocationChanged()
+    {
+        foreach(var p in packs) { p.Selected=null;p.ForceDownload=false; }
+        if(page==0) UpdatePath();
+    }
     void LocationPage()
     {
-        StartPage(0, "STANDARD", "Standard installation", "Check files   →");
-        LabelAt(body, "Recommended: Anomaly + GAMMA RC3. Setup creates STALKER inside the selected location.", 1, 52, 690, 46, 11, Muted);
-        var box = Put(body, new Panel { BackColor = Card }, 2, 102, 555, 48);
-        Put(box, path, 14, 12, 526, 26);
-        ButtonAt(body, "Browse…", 568, 102, 124, 48, () =>
-        {
-            using (var dialog = new FolderBrowserDialog { Description = "Choose a drive or parent folder for STALKER", SelectedPath = path.Text })
-                if (dialog.ShowDialog(this) == DialogResult.OK)
-                    path.Text = LiveSupport.ChooseRoot(dialog.SelectedPath);
-        });
-        preview = LabelAt(body, "", 3, 155, 688, 82, 10, Mint);
-        UpdatePath();
-        Put(body, cleanup, 4, 239, 687, 32);
-        ButtonAt(body,"Advanced independent installation…",3,280,330,40,()=>{
-            using(var advanced=new global::Wizard(path.Text))
-            {
-                advanced.ShowDialog(this);
-                if(!String.IsNullOrEmpty(advanced.SelectedLocation)) path.Text=advanced.SelectedLocation;
-            }
-            UpdatePath();
-        });
-        LabelAt(body,"Individual mod downloading, recovery and maintenance.",345,281,342,42,9,Muted);
-        LabelAt(body, "Allow 150 GB for a fresh install. Local archives are always kept.", 3, 329, 680, 26, 9, Muted);
-    }
-    void UpdatePath()
-    {
+        body.SuspendLayout();
         try
         {
-            string r = global::Install.ResolveLocation(path.Text);
-            preview.ForeColor = Mint;
-            string free=(new DriveInfo(Path.GetPathRoot(r)).AvailableFreeSpace / 1e9).ToString("0")+" GB free";
-            bool legacy=!String.Equals(Path.GetFileName(r),LiveSupport.ParentFolder,StringComparison.OrdinalIgnoreCase);
-            preview.Text="Install root: "+r+"   •   "+free+"\r\nAnomaly  +  GAMMA  +  .gamma-cache\r\nDownloads: "+LiveSupport.DownloadsDir(r)+(legacy?"\r\nExisting installation — original location retained.":"");
-            try { StandardSetup.RequireStandardRoot(r); next.Enabled=true; }
-            catch(Exception ex) { preview.ForeColor=Gold; preview.Text="Install root: "+r+"\r\n"+ex.Message; next.Enabled=false; }
+            StartPage(0, "STANDARD", "Standard installation", "Check files   →");
+            LabelAt(body, "Recommended: Anomaly + GAMMA RC3. Choose a parent for the STALKER folder.", 1, 48, 690, 44, 11, Muted);
+            var box = Put(body, new Panel { BackColor = Card }, 2, 102, 555, 48);
+            Put(box, path, 14, 12, 526, 26);
+            ButtonAt(body, "Browse…", 568, 102, 124, 48, () =>
+            {
+                using(var dialog=new FolderBrowserDialog { Description="Choose a drive or parent folder for STALKER", SelectedPath=path.Text })
+                    if(dialog.ShowDialog(this)==DialogResult.OK)
+                        path.Text=global::Install.PreviewLocation(dialog.SelectedPath,legacy.Checked);
+            });
+            checkedInput=null;
+            preview=LabelAt(body,"",3,155,688,82,10,Mint);
+            Put(body,legacy,4,239,687,26);
+            Put(body,cleanup,4,269,687,32);
+            LabelAt(body,"Allow 150 GB for a fresh install. Local archives are always kept.",3,329,680,26,9,Muted);
+            UpdatePath();
         }
-        catch (Exception e) { preview.ForeColor = Gold; preview.Text = e.Message; next.Enabled=false; }
+        finally { body.ResumeLayout(false); }
+    }
+    string checkedInput;
+    bool checkedLegacy;
+    DateTime checkedAt;
+    void UpdatePath(bool keepResult=false)
+    {
+        if(preview==null || preview.IsDisposed || page!=0) return;
+        CancelLocationCheck();
+        string input=path.Text;
+        bool useLegacy=legacy.Checked;
+        bool reuse=keepResult && checkedInput==input && checkedLegacy==useLegacy;
+        if(reuse && DateTime.UtcNow-checkedAt<TimeSpan.FromSeconds(3)) return;
+        try
+        {
+            if(!reuse)
+            {
+                checkedInput=null;
+                next.Enabled=false;
+                string draft=global::Install.PreviewLocation(input,useLegacy);
+                preview.ForeColor=Mint;
+                preview.Text="Install root: "+draft+"   •   Checking drive…\r\nAnomaly  +  GAMMA  +  .gamma-cache\r\nDownloads: "+LiveSupport.DownloadsDir(draft);
+            }
+        }
+        catch(Exception ex) { preview.ForeColor=Gold;preview.Text=ex.Message;return; }
+        ProbeLocation(() =>
+        {
+            string r=global::Install.ResolveLocation(input,useLegacy);
+            string free=(new DriveInfo(Path.GetPathRoot(r)).AvailableFreeSpace/1e9).ToString("0")+" GB free";
+            StandardSetup.RequireStandardRoot(r);
+            return Tuple.Create(r,free);
+        }, result =>
+        {
+            string r=result.Item1;
+            preview.ForeColor=Mint;
+            preview.Text="Install root: "+r+"   •   "+result.Item2+"\r\nAnomaly  +  GAMMA  +  .gamma-cache\r\nDownloads: "+LiveSupport.DownloadsDir(r);
+            checkedInput=input;checkedLegacy=useLegacy;checkedAt=DateTime.UtcNow;
+            next.Enabled=true;
+        }, ex => { checkedInput=null;next.Enabled=false;preview.ForeColor=Gold;preview.Text="Install root: "+global::Install.PreviewLocation(input,useLegacy)+"\r\n"+ex.Message; });
+    }
+    async void RefreshSources()
+    {
+        if(loading!=null && !loading.IsCompleted) return;
+        footer.Text="Checking the GitHub guide…";
+        loading=Task.Run(()=>sources.Refresh());
+        await loading;
+        if(!IsDisposed) footer.Text=sources.Status;
     }
     void Choose(int i)
     {
@@ -579,6 +647,7 @@ class Wizard : Form
     void FilesPage()
     {
         StartPage(1, "ARCHIVES", "Review game files", "Start setup   →");
+        if(refreshSources && loading==null) RefreshSources();
         LabelAt(body, "Setup checks SHA-256 before extracting. Use Browse for renamed files or other folders.", 2, 48, 690, 36, 10, Muted);
         for (int i = 0; i < 2; i++)
         {
@@ -625,7 +694,7 @@ class Wizard : Form
         };
         ButtonAt(body, "Rescan", 320, 273, 101, 35, () => { foreach (var p in packs) p.ForceDownload = false; FilesPage(); });
         ButtonAt(body, "Guide ↗", 432, 273, 110, 35, () => Open(Sources.Wiki));
-        ButtonAt(body, "Refresh links", 553, 273, 138, 35, async () => { if (loading != null && !loading.IsCompleted) return; footer.Text = "Refreshing links…"; loading = sources.Refresh(); await loading; if (!IsDisposed) footer.Text = sources.Status; });
+        ButtonAt(body, "Refresh links", 553, 273, 138, 35, () => RefreshSources());
         LabelAt(body, "For manual downloads, save to the STALKER cache shown on the location screen or select an existing archive.", 2, 321, 690, 30, 9, Muted);
         if (packs.All(p => p.Existing))
             next.Text = "Continue   →";
@@ -695,13 +764,22 @@ class Wizard : Form
             return;
         if (page == 0)
         {
-            root = global::Install.ResolveLocation(path.Text);
-            path.Text=root;
-            StandardSetup.RequireStandardRoot(root);
-            Install.CheckDrive(root);
-            foreach (var p in packs)
-                p.Existing = Install.Exists(root, p);
-            FilesPage();
+            root = ResolvePath();
+            locked=true;
+            next.Enabled=false;back.Enabled=false;body.Enabled=false;
+            try
+            {
+                string candidate=root;
+                await Task.Run(() =>
+                {
+                    StandardSetup.RequireStandardRoot(candidate);
+                    Install.CheckDrive(candidate);
+                    foreach(var p in packs) p.Existing=Install.Exists(candidate,p);
+                });
+                path.Text=root;
+                FilesPage();
+            }
+            finally { locked=false;body.Enabled=true;back.Enabled=true; if(page==0) UpdatePath(); }
             return;
         }
         if(page==2)

@@ -46,13 +46,25 @@ static class Install
                 return Convert.ToInt32(row["DiskNumber"]);
         return -1;
     }
-    public static string ResolveLocation(string input)
+    static string LocalPath(string input)
     {
         string raw=(input??"").Trim().Replace('/','\\');
         if(Regex.IsMatch(raw,@"^[a-zA-Z]:$")) raw+="\\";
         if(!Regex.IsMatch(raw,@"^[a-zA-Z]:\\") || raw.Substring(2).Contains(":"))
             throw new IOException("Choose a local drive or folder.");
-        return Validate(LiveSupport.ChooseRoot(raw));
+        return Path.GetFullPath(raw);
+    }
+    public static string PreviewLocation(string input, bool legacy = false)
+    {
+        string raw=LocalPath(input);
+        // No drive, file or directory queries on the UI thread.
+        return legacy ? raw : LiveSupport.ChooseRoot(raw);
+    }
+    public static string ResolveLocation(string input, bool legacy = false)
+    {
+        string root=Validate(LiveSupport.ChooseRoot(LocalPath(input),legacy));
+        LiveSupport.RequireNotNested(root);
+        return root;
     }
     public static string Validate(string path)
     {
@@ -87,15 +99,15 @@ static class Boot
     }
 }
 
-class Wizard : Form
+class Wizard : SetupView
 {
     public static readonly Color Bg = Color.FromArgb(20, 25, 26), Gold = Color.FromArgb(245, 191, 77), Card = Color.FromArgb(33, 40, 41), Muted = Color.FromArgb(171, 186, 184), Mint = Color.FromArgb(136, 214, 173);
-    readonly Panel body = new Panel { Location = new Point(38, 122), Size = new Size(694, 355) };
+    readonly Panel body = new BufferedPanel { Location = new Point(38, 122), Size = new Size(694, 355) };
     readonly TextBox path = new TextBox { Text = Path.Combine(@"C:\Games",LiveSupport.ParentFolder), BackColor = Card, ForeColor = Color.White, BorderStyle = BorderStyle.None, Font = new Font("Segoe UI", 12) };
     readonly Button back, next;
     readonly Label step;
     readonly List<string> recentLogs = new List<string>();
-    public string SelectedLocation { get { return TryValidatePath(); } }
+    readonly CheckBox legacy = new CheckBox { Text = "Resume older installation (use its original folder)", ForeColor = Color.White };
     string root, archive;
     readonly Dictionary<string,string> selectedFiles=new Dictionary<string,string>(StringComparer.OrdinalIgnoreCase);
     int page; // 0=Home, 1=Results, 2=Progress, 3=Maintenance
@@ -104,32 +116,24 @@ class Wizard : Form
     CancellationTokenSource stop;
     readonly CheckBox offline = new CheckBox { Text = "Offline source check only", ForeColor = Color.White };
 
-    public Wizard(string initialPath=null)
+    public Wizard()
     {
-        if(!String.IsNullOrWhiteSpace(initialPath))
-            try {path.Text=Install.ResolveLocation(initialPath);} catch {}
-        Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath);
-        Text = "GAMMA Setup";
-        AutoScaleMode = AutoScaleMode.None;
-        ClientSize = new Size(770, 565);
-        FormBorderStyle = FormBorderStyle.FixedSingle;
-        MaximizeBox = false;
-        StartPosition = FormStartPosition.CenterScreen;
+        SuspendLayout();
         BackColor = Bg;
         ForeColor = Color.White;
         Font = new Font("Segoe UI", 10);
         DoubleBuffered = true;
         LabelAt(this, "G A M M A", 85, 24, 250, 31, 17, Color.White, true);
-        LabelAt(this, "UNOFFICIAL  /  PLUG & PLAY SETUP", 87, 56, 330, 19, 8, Muted, true);
+        LabelAt(this, "UNOFFICIAL  /  WINDOWS SETUP", 87, 56, 330, 19, 8, Muted, true);
         step = LabelAt(this, "", 414, 33, 316, 32, 10, Gold, true);
         step.TextAlign = ContentAlignment.MiddleRight;
         Controls.Add(body);
-        LabelAt(this, "Advanced independent installer  •  Beta", 38, 499, 340, 40, 9, Muted);
-        back = ButtonAt(this, "← Standard", 386, 496, 112, 46, () =>
+        LabelAt(this, "Advanced independent installer  •  Beta", 38, 499, 303, 40, 9, Muted);
+        back = ButtonAt(this, "Standard mode", 352, 496, 146, 46, () =>
         {
             if (stop != null) { stop.Cancel(); back.Enabled = false; }
             else if (page == 1 || page == 3) LocationPage();
-            else Close();
+            else SwitchMode();
         });
         next = ButtonAt(this, "Install G.A.M.M.A.   →", 512, 496, 220, 46, async () =>
         {
@@ -137,10 +141,12 @@ class Wizard : Form
             catch (Exception ex) { Log("ERROR: " + ex.Message); Info(ex.Message); }
         }, true);
 
-        path.TextChanged += (o, e) => { selectedFiles.Clear(); UpdatePath(); };
-        path.Validated += (o,e) => { try { path.Text=Install.ResolveLocation(path.Text); } catch { } };
-        FormClosing += (o, e) => { if (stop != null) { e.Cancel = true; stop.Cancel(); } };
+        path.TextChanged += (o, e) => LocationChanged();
+        legacy.CheckedChanged += (o,e) => LocationChanged();
+        VisibleChanged += (o,e) => { if(Visible && page==0) UpdatePath(true); };
+        HandleCreated += (o,e) => { if(Visible && page==0) UpdatePath(); };
         LocationPage();
+        ResumeLayout(false);
     }
 
     void Log(string message)
@@ -211,124 +217,152 @@ class Wizard : Form
 
     void StartPage(int n, string name, string title, string action)
     {
-        body.Controls.Clear();
+        CancelLocationCheck();
+        ClearPage(body,path,legacy,offline);
         page = n;
         step.Text = "0" + (n == 3 ? 2 : n == 1 ? 3 : n == 2 ? 2 : 1) + "    /    " + name;
         next.Text = action;
-        back.Text = (n == 1 || n == 3) ? "Back" : n == 2 ? "Stop" : "← Standard";
+        back.Text = (n == 1 || n == 3) ? "Back" : n == 2 ? "Stop" : "Standard mode";
         back.Enabled = true;
         next.Enabled = true;
         Invalidate();
-        LabelAt(body, title, 0, 0, 690, 44, 21, Color.White, true);
+        LabelAt(body, title, 0, 0, 690, 46, 21, Color.White, true);
     }
 
-    Label preview;
-    Label detectedHint;
+    Label preview, detectedHint;
+    Button play, toolsToggle;
+    Panel toolsPanel;
+    public override string LocationText => path.Text;
+    public override bool LegacySelection => legacy.Checked;
+    public override void SetLocation(string input,bool useLegacy)
+    {
+        if(path.Text!=input) path.Text=input;
+        if(legacy.Checked!=useLegacy) legacy.Checked=useLegacy;
+    }
+    public override bool AllowClose()
+    {
+        if(stop==null) return true;
+        stop.Cancel();
+        return false;
+    }
+    string ResolvePath() => Install.ResolveLocation(path.Text,legacy.Checked);
+    void LocationChanged()
+    {
+        selectedFiles.Clear();
+        if(page==0) UpdatePath();
+    }
     void LocationPage()
     {
-        StartPage(0, "ADVANCED", "Advanced independent installation", "Install G.A.M.M.A.   →");
-        LabelAt(body, "Choose a drive or folder. Setup creates STALKER with Anomaly, GAMMA and its cache.", 1, 48, 690, 40, 11, Muted);
-
-        var box = Put(body, new Panel { BackColor = Card }, 2, 98, 555, 48);
-        Put(box, path, 14, 12, 526, 26);
-        ButtonAt(body, "Browse…", 568, 98, 124, 48, () =>
+        body.SuspendLayout();
+        try
         {
-            using (var dialog = new FolderBrowserDialog { Description = "Choose a parent for STALKER or select your previous install folder to resume", SelectedPath = path.Text })
-                if (dialog.ShowDialog(this) == DialogResult.OK)
-                    path.Text = LiveSupport.ChooseRoot(dialog.SelectedPath);
-        });
-
-        preview = LabelAt(body, "", 3, 153, 688, 64, 10, Mint);
-        detectedHint = LabelAt(body, "", 3, 217, 688, 28, 9, Muted);
-        UpdatePath();
-
-        // Single clean toggle button for everything advanced!
-        ButtonAt(body, showAdvanced ? "Advanced ▴" : "Advanced ▾", 3, 246, 138, 36, () =>
-        {
-            showAdvanced = !showAdvanced;
-            LocationPage();
-        });
-
-        string playReason;
-        bool canPlay = Mo2Launcher.CanLaunch(TryValidatePath(), out playReason);
-        if (canPlay)
-        {
-            ButtonAt(body, "Play G.A.M.M.A.", 152, 246, 180, 36, () =>
+            StartPage(0, "ADVANCED", "Advanced installation", "Install G.A.M.M.A.   →");
+            LabelAt(body, "Independent mod downloads. Choose a parent for the STALKER folder.", 1,48,690,44,11,Muted);
+            var box=Put(body,new Panel { BackColor=Card },2,102,555,48);
+            Put(box,path,14,12,526,26);
+            ButtonAt(body,"Browse…",568,102,124,48,() =>
             {
-                Mo2Launcher.LaunchPortable(Install.ResolveLocation(path.Text));
-            }, true);
-        }
-
-        if (showAdvanced)
-        {
-            var adv = Put(body, new Panel { BackColor = Color.FromArgb(26, 32, 33) }, 2, 290, 690, 62);
-            ButtonAt(adv, "Anomaly .7z…", 6, 12, 114, 36, () =>
-            {
-                using (var dialog = new OpenFileDialog { Filter = "Anomaly archive|*.7z" })
-                    if (dialog.ShowDialog(this) == DialogResult.OK) { archive = dialog.FileName; LocationPage(); }
+                using(var dialog=new FolderBrowserDialog { Description="Choose a drive or parent folder for STALKER", SelectedPath=path.Text })
+                    if(dialog.ShowDialog(this)==DialogResult.OK)
+                        path.Text=Install.PreviewLocation(dialog.SelectedPath,legacy.Checked);
             });
-            ButtonAt(adv, "Open cache", 126, 12, 198, 36, () =>
-            {
-                string folder=ActiveCacheDir(Install.ResolveLocation(path.Text));
+            checkedInput=null;
+            preview=LabelAt(body,"",3,155,688,82,10,Mint);
+            Put(body,legacy,4,239,687,26);
+            toolsToggle=ButtonAt(body,showAdvanced?"Tools ▴":"Tools ▾",3,269,138,32,()=>{
+                showAdvanced=!showAdvanced;
+                toolsToggle.Text=showAdvanced?"Tools ▴":"Tools ▾";
+                toolsPanel.Visible=showAdvanced;
+                detectedHint.Visible=!showAdvanced;
+            });
+            play=ButtonAt(body,"Play G.A.M.M.A.",152,269,180,32,()=>Mo2Launcher.LaunchPortable(ResolvePath()),true);
+            play.Visible=false;
+            detectedHint=LabelAt(body,"",3,309,688,42,9,Muted);
+            toolsPanel=Put(body,new BufferedPanel { BackColor=Color.FromArgb(26,32,33) },2,305,690,48);
+            ButtonAt(toolsPanel,"Anomaly .7z…",6,6,114,36,()=>{
+                using(var dialog=new OpenFileDialog { Filter="Anomaly archive|*.7z" })
+                    if(dialog.ShowDialog(this)==DialogResult.OK) { archive=dialog.FileName; UpdatePath(); }
+            });
+            ButtonAt(toolsPanel,"Open cache",126,6,198,36,()=>{
+                string folder=ActiveCacheDir(ResolvePath());
                 if(Directory.Exists(folder)) Process.Start(new ProcessStartInfo(folder){UseShellExecute=true});
                 else Info("The cache is created when setup starts. It stores downloaded files for retries.");
             });
-            ButtonAt(adv, "Sources", 330, 12, 112, 36, async () =>
-            {
-                try { await RunReview(false); } catch (Exception e) { Info(e.Message); }
+            ButtonAt(toolsPanel,"Sources",330,6,112,36,async ()=>{
+                try { await RunReview(false); } catch(Exception e) { Info(e.Message); }
             });
-            ButtonAt(adv, "Verify", 448, 12, 86, 36, async () =>
-            {
-                try { await RunReview(true); } catch (Exception e) { Info(e.Message); }
+            ButtonAt(toolsPanel,"Verify",448,6,86,36,async ()=>{
+                try { await RunReview(true); } catch(Exception e) { Info(e.Message); }
             });
-            ButtonAt(adv, "Maintenance…", 540, 12, 144, 36, () => MaintenancePage());
+            ButtonAt(toolsPanel,"Maintenance…",540,6,144,36,()=>MaintenancePage());
+            toolsPanel.Visible=showAdvanced;
+            detectedHint.Visible=!showAdvanced;
+            UpdatePath();
         }
+        finally { body.ResumeLayout(false); }
     }
 
     string TryValidatePath()
     {
-        try { return Install.ResolveLocation(path.Text); }
+        try { return ResolvePath(); }
         catch { return null; }
     }
 
-    void UpdatePath()
+    string checkedInput;
+    bool checkedLegacy;
+    DateTime checkedAt;
+    void UpdatePath(bool keepResult=false)
     {
-        if (preview == null) return;
+        if(preview==null || preview.IsDisposed || page!=0) return;
+        CancelLocationCheck();
+        string input=path.Text, localArchive=archive;
+        bool useLegacy=legacy.Checked;
+        bool reuse=keepResult && checkedInput==input && checkedLegacy==useLegacy;
+        if(reuse && DateTime.UtcNow-checkedAt<TimeSpan.FromSeconds(3)) return;
         try
         {
-            var dir = Install.ResolveLocation(path.Text);
-            var disk = new DriveInfo(Path.GetPathRoot(dir));
-            string free = StoragePreflight.FormatBytes(disk.AvailableFreeSpace);
-            preview.ForeColor = disk.AvailableFreeSpace >= 120L * 1024 * 1024 * 1024 ? Mint : Gold;
-            bool resume=LiveSupport.InProgress(dir);
-            bool complete=LiveSupport.Complete(dir);
-            next.Text=complete ? "Open MO2" : resume ? "Resume setup   →" : "Install G.A.M.M.A.   →";
-            preview.Text = "Install root: " + dir + "   •   " + free + " free" +
-                "\r\nAnomaly  +  GAMMA  +  .gamma-cache\r\nCache: " + ActiveCacheDir(dir);
-            next.Enabled=true;
-            try { StandardSetup.RequireIndependentRoot(dir); }
-            catch(Exception ex) { preview.ForeColor=Gold;preview.Text="Install root: "+dir+"\r\n"+ex.Message;next.Enabled=false; }
-            if (detectedHint != null)
+            if(!reuse)
             {
-                string foundAnomaly = LiveInstaller.TryFindLocalAnomaly(dir, ActiveCacheDir(dir), archive);
-                bool has7z = new SevenZip(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "7zr.exe")).HasFullExtractor;
-                var notes = new List<string>();
-                if (resume) notes.Add("Existing files detected. Keep this location to resume.");
-                if(!String.Equals(Path.GetFileName(dir),LiveSupport.ParentFolder,StringComparison.OrdinalIgnoreCase))
-                    notes.Add("Existing legacy root (not renamed).");
-                else if (foundAnomaly != null) notes.Add("✓ Found " + Path.GetFileName(foundAnomaly) + " (will reuse it)");
-                if (!has7z) notes.Add("RAR files may need 7-Zip.");
-                detectedHint.ForeColor = foundAnomaly != null ? Mint : Muted;
-                detectedHint.Text = String.Join("   •   ", notes);
+                checkedInput=null;
+                next.Enabled=false;
+                next.Text="Install G.A.M.M.A.   →";
+                play.Visible=false;
+                detectedHint.Text="";
+                string draft=Install.PreviewLocation(input,useLegacy);
+                preview.ForeColor=Mint;
+                preview.Text="Install root: "+draft+"   •   Checking drive…\r\nAnomaly  +  GAMMA  +  .gamma-cache\r\nDownloads: "+LiveSupport.DownloadsDir(draft);
             }
         }
-        catch (Exception e)
+        catch(Exception ex) { preview.ForeColor=Gold;preview.Text=ex.Message;return; }
+        ProbeLocation(() =>
         {
-            preview.ForeColor = Gold;
-            preview.Text = e.Message;
-            next.Enabled=false;
-            if (detectedHint != null) detectedHint.Text = "";
-        }
+            string dir=Install.ResolveLocation(input,useLegacy);
+            long free=new DriveInfo(Path.GetPathRoot(dir)).AvailableFreeSpace;
+            StandardSetup.RequireIndependentRoot(dir);
+            bool complete=LiveSupport.Complete(dir);
+            bool resume=!complete && LiveSupport.InProgress(dir);
+            string reason;
+            bool canPlay=Mo2Launcher.CanLaunch(dir,out reason);
+            string found=LiveInstaller.TryFindLocalAnomaly(dir,ActiveCacheDir(dir),localArchive);
+            bool has7z=new SevenZip(Path.Combine(AppDomain.CurrentDomain.BaseDirectory,"7zr.exe")).HasFullExtractor;
+            var notes=new List<string>();
+            if(resume) notes.Add("Existing files detected. Resume at this location.");
+            if(!String.Equals(Path.GetFileName(dir),LiveSupport.ParentFolder,StringComparison.OrdinalIgnoreCase)) notes.Add("Existing legacy root (not renamed).");
+            if(found!=null) notes.Add("Found "+Path.GetFileName(found)+" (will reuse it)");
+            if(!has7z) notes.Add("RAR files may need 7-Zip.");
+            return new {dir,free,complete,resume,canPlay,found,notes=String.Join("   •   ",notes)};
+        }, result =>
+        {
+            string dir=result.dir;
+            preview.ForeColor=result.free>=120L*1024*1024*1024?Mint:Gold;
+            preview.Text="Install root: "+dir+"   •   "+StoragePreflight.FormatBytes(result.free)+" free\r\nAnomaly  +  GAMMA  +  .gamma-cache\r\nDownloads: "+LiveSupport.DownloadsDir(dir);
+            detectedHint.ForeColor=result.found!=null?Mint:Muted;
+            detectedHint.Text=result.notes;
+            play.Visible=result.canPlay;
+            next.Text=result.complete?"Open MO2":result.resume?"Resume setup   →":"Install G.A.M.M.A.   →";
+            checkedInput=input;checkedLegacy=useLegacy;checkedAt=DateTime.UtcNow;
+            next.Enabled=true;
+        }, ex => { checkedInput=null;next.Enabled=false;play.Visible=false;preview.ForeColor=Gold;preview.Text="Install root: "+Install.PreviewLocation(input,useLegacy)+"\r\n"+ex.Message; });
     }
 
     void MaintenancePage()
@@ -340,7 +374,7 @@ class Wizard : Form
         ButtonAt(body, "Preview / Repair", 2, 92, 220, 40, () => PreviewAndRepair());
         ButtonAt(body, "Shader cache cleanup", 236, 92, 220, 40, () =>
         {
-            string dir = Install.ResolveLocation(path.Text);
+            string dir = ResolvePath();
             var previewInfo = RepairService.PreviewShaderCacheCleanup(dir);
             if (previewInfo.Paths.Count == 0) { Info("No shader cache files found."); return; }
             if (MessageBox.Show(this, "Remove " + previewInfo.Paths.Count + " shader cache files (" + StoragePreflight.FormatBytes(previewInfo.TotalBytes) + ")?",
@@ -349,7 +383,7 @@ class Wizard : Form
         });
         ButtonAt(body, "ReShade cleanup", 470, 92, 220, 40, () =>
         {
-            string dir = Install.ResolveLocation(path.Text);
+            string dir = ResolvePath();
             var previewInfo = RepairService.PreviewReShadeCleanup(dir);
             if (previewInfo.Paths.Count == 0) { Info("No known obsolete ReShade files found in Anomaly/bin."); return; }
             if (MessageBox.Show(this, "Remove " + previewInfo.Paths.Count + " standard ReShade file(s)? Custom presets stay untouched.",
@@ -359,14 +393,14 @@ class Wizard : Form
 
         ButtonAt(body, "Backup settings", 2, 144, 220, 40, () =>
         {
-            string dir = Install.ResolveLocation(path.Text);
+            string dir = ResolvePath();
             string backupDir = Path.Combine(ActiveCacheDir(dir), "backups");
             var saved = McmBackup.BackupUserState(dir, backupDir, CancellationToken.None);
             Info(saved.Count == 0 ? "No user settings files found to back up." : "Backed up " + saved.Count + " file(s) to:\r\n" + backupDir);
         });
         ButtonAt(body, "Restore backup", 236, 144, 220, 40, () =>
         {
-            string dir = Install.ResolveLocation(path.Text);
+            string dir = ResolvePath();
             string backupRoot = Path.Combine(ActiveCacheDir(dir), "backups");
             if (!Directory.Exists(backupRoot)) { Info("No backups found yet."); return; }
             var stamps = Directory.GetDirectories(backupRoot, "settings-*").OrderByDescending(d => d).ToArray();
@@ -377,7 +411,7 @@ class Wizard : Form
         });
         ButtonAt(body, "Prune unused cache", 470, 144, 220, 40, () =>
         {
-            string dir = Install.ResolveLocation(path.Text);
+            string dir = ResolvePath();
             string cdir = ActiveCacheDir(dir);
             if (!Directory.Exists(cdir)) { Info("No cache folder found."); return; }
             var cache = new Cache(cdir, null);
@@ -390,7 +424,7 @@ class Wizard : Form
 
         ButtonAt(body, "Import offline bundle", 2, 196, 220, 40, () =>
         {
-            string dir = Install.ResolveLocation(path.Text);
+            string dir = ResolvePath();
             using (var dialog = new FolderBrowserDialog { Description = "Select offline bundle folder (contains bundle.json)" })
             {
                 if (dialog.ShowDialog(this) != DialogResult.OK) return;
@@ -425,7 +459,7 @@ class Wizard : Form
 
     void PreviewAndRepair()
     {
-        string dir = Install.ResolveLocation(path.Text);
+        string dir = ResolvePath();
         if (!File.Exists(Path.Combine(dir, "install.json")))
         {
             bool hasAnomaly = File.Exists(Path.Combine(dir, "Anomaly", "bin", "AnomalyDX11.exe"));
@@ -462,9 +496,9 @@ class Wizard : Form
     {
         if (page == 1 && next.Text=="Try again") return RunLiveInstall();
         if (page == 1 || page == 3) { LocationPage(); return Task.CompletedTask; }
-        if(LiveSupport.Complete(Install.ResolveLocation(path.Text)))
+        if(LiveSupport.Complete(ResolvePath()))
         {
-            Mo2Launcher.LaunchPortable(Install.ResolveLocation(path.Text));
+            Mo2Launcher.LaunchPortable(ResolvePath());
             return Task.CompletedTask;
         }
         return RunLiveInstall();
@@ -473,7 +507,7 @@ class Wizard : Form
     async Task RunLiveInstall()
     {
         if (stop != null) return;
-        root = Install.ResolveLocation(path.Text);
+        root = ResolvePath();
         path.Text=root;
         StandardSetup.RequireIndependentRoot(root);
         string cacheDir = Install.Validate(ActiveCacheDir(root));
@@ -607,7 +641,7 @@ class Wizard : Form
     async Task RunReview(bool verify)
     {
         if (stop != null) return;
-        root = Install.ResolveLocation(path.Text);
+        root = ResolvePath();
         path.Text=root;
         StandardSetup.RequireIndependentRoot(root);
         string cacheDir = Install.Validate(ActiveCacheDir(root));

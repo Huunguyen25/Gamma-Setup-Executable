@@ -87,7 +87,7 @@ sealed class LiveFlowTests : HttpMessageHandler
         File.WriteAllText(Path.Combine(root,"GAMMA","ModOrganizer.exe"),"test");
         string settings=Path.Combine(Directory.CreateDirectory(Path.Combine(root,"Anomaly","appdata")).FullName,"user.ltx");
         File.WriteAllText(settings,"my settings");
-        Check(LiveSupport.ChooseRoot(root)==root && LiveSupport.InProgress(root),"resume original layout without nesting");
+        Check(LiveSupport.ChooseRoot(root,true)==root && LiveSupport.InProgress(root),"resume original layout without nesting");
         string maker="Audio\n"+addon+"\t0\t- Dev\tTest\n"+String.Concat(Enumerable.Range(1,4).Select(n=>"https://www.moddb.com/addons/start/"+n+"\t0\t- Dev\tBlocked "+n+"\n"))+
             String.Concat(Enumerable.Repeat("Group\n",305))+
             Catalog.GammaLargeFilesPlaceholderUrl+"\t0\t- Team\tGunslinger Guns for Anomaly\n";

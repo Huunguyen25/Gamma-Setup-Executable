@@ -30,23 +30,41 @@ static class LiveSupport
             Directory.Exists(LegacyStandardCache(dir));
     }
 
-    public static string ChooseRoot(string selected)
+    // Normal selection is always a parent, even if it contains old installation markers.
+    // Legacy resume is opt-in, so a stale cache cannot silently change a fresh destination.
+    public static string ChooseRoot(string selected, bool legacy = false)
     {
         string full=Path.GetFullPath(selected);
         string volume=Path.GetPathRoot(full);
         string dir=full.TrimEnd(Path.DirectorySeparatorChar,Path.AltDirectorySeparatorChar);
         if(String.Equals(dir,volume.TrimEnd(Path.DirectorySeparatorChar,Path.AltDirectorySeparatorChar),StringComparison.OrdinalIgnoreCase))
+        {
+            Guard.Require(!legacy,"Choose an existing installation folder, not a drive root.");
             return Path.Combine(volume,ParentFolder);
-        if(String.Equals(Path.GetFileName(dir),ParentFolder,StringComparison.OrdinalIgnoreCase) || ExistingRoot(dir))
+        }
+        if(String.Equals(Path.GetFileName(dir),ParentFolder,StringComparison.OrdinalIgnoreCase))
             return dir;
+        if(legacy && ExistingRoot(dir)) return dir;
 
-        // Selecting an existing game/cache child should return the owning installation,
-        // not create STALKER inside its game or mod folder.
+        // Refuse to nest another installation inside the game/cache. A STALKER child
+        // can be recognized without disk I/O; an old root requires explicit resume.
         string child=dir;
         for(string parent=Path.GetDirectoryName(child);!String.IsNullOrEmpty(parent);child=parent,parent=Path.GetDirectoryName(child))
-            if(new[]{"Anomaly","GAMMA",".gamma-cache",".gamma-standard-cache"}.Contains(Path.GetFileName(child),StringComparer.OrdinalIgnoreCase) && ExistingRoot(parent))
-                return parent;
+        {
+            if(!new[]{"Anomaly","GAMMA",".gamma-cache",".gamma-standard-cache"}.Contains(Path.GetFileName(child),StringComparer.OrdinalIgnoreCase)) continue;
+            if(String.Equals(Path.GetFileName(parent),ParentFolder,StringComparison.OrdinalIgnoreCase)) return parent;
+            if(legacy && ExistingRoot(parent)) return parent;
+        }
+        Guard.Require(!legacy,"No existing installation was found. Turn off legacy resume to create STALKER.");
         return Path.Combine(dir,ParentFolder);
+    }
+
+    // Call on the validated installation path before any writes, not during a preview.
+    public static void RequireNotNested(string root)
+    {
+        for(var dir=new DirectoryInfo(root);dir.Parent!=null;dir=dir.Parent)
+            if(new[]{"Anomaly","GAMMA",".gamma-cache",".gamma-standard-cache"}.Contains(dir.Name,StringComparer.OrdinalIgnoreCase) && ExistingRoot(dir.Parent.FullName))
+                throw new IOException("Select the existing installation root instead of a game or cache subfolder.");
     }
 
     public static bool InProgress(string root)
