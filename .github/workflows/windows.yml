@@ -20,3 +20,40 @@ jobs:
           name: GammaSetup
           path: GammaSetup.exe
           if-no-files-found: error
+
+  preview:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/experimental/auto-setup' && github.event.before == '13cb928d84544a17ce797b9cc076407ebaa0582f'
+    needs: build
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: GammaSetup
+          path: dist
+      - name: Publish first experimental prerelease
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          Move-Item dist/GammaSetup.exe dist/GammaSetup-AutoPreview.exe
+          git archive --format=zip --output=dist/GammaSetup-AutoPreview-Source.zip HEAD
+          if ($LASTEXITCODE) { throw "Source archive failed" }
+          Get-FileHash dist/*.exe,dist/*.zip -Algorithm SHA256 | ForEach-Object { "$($_.Hash.ToLower())  $(Split-Path $_.Path -Leaf)" } | Set-Content dist/SHA256SUMS.txt
+          @'
+          ## GAMMA Setup • Automatic installation preview
+          
+          Download **GammaSetup-AutoPreview.exe** for Windows x64. This unsigned build is for testing on a fresh installation. Keep your existing game and saves separate.
+          
+          - **Automatic install** uses [FaithBeam's stalker-gamma CLI](https://github.com/FaithBeam/stalker-gamma-cli/releases). Download and extract the Windows CLI separately, choose a fresh parent folder, select Automatic install, pick stalker-gamma.exe and click Install. Allow 150 GB free. This mode downloads Anomaly, configures MO2 and installs GAMMA mods using the CLI's current sources.
+          - **Official archive mode** attempts the first DX11 launch and checks appdata/user.ltx. If the menu stays open, quit normally. Finish initialization and mod installation in the official launcher.
+          
+          Live game startup and a complete mod download have not been verified. See the branch README for recovery steps and known limitations.
+          '@ | Set-Content release.md
+          gh release create v0.1.0-alpha.1 --target "$env:GITHUB_SHA" --prerelease --latest=false --title "GAMMA Setup v0.1.0-alpha.1 • Automatic install preview" --notes-file release.md dist/GammaSetup-AutoPreview.exe dist/GammaSetup-AutoPreview-Source.zip dist/SHA256SUMS.txt
+          if ($LASTEXITCODE) { throw "Release creation failed" }
+          gh release view v0.1.0-alpha.1 --json isPrerelease,assets,url

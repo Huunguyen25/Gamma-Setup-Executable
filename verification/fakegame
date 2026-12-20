@@ -1,0 +1,7 @@
+#!/bin/sh
+mkdir -p ../appdata
+if [ "$TEST_GAME" != empty ]; then
+printf 'vid_mode 1920x1080\nrenderer renderer_r4\nrs_fullscreen off\n' > ../appdata/user.ltx
+fi
+if [ "$TEST_GAME" = crash ]; then exit 1; fi
+exit 0

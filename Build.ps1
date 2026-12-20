@@ -10,7 +10,7 @@ try {
  $embedded=Get-ChildItem *.dll,*.txt,7zr.exe | ForEach-Object {"/resource:$($_.Name),$($_.Name)"}
  $options=@('/target:winexe','/win32icon:Gamma.ico','/out:GammaSetup.exe')
  if($TestBuild){$options=@('/target:exe','/main:Smoke','Smoke.cs','/out:Smoke.exe')}
- dotnet $compiler /nologo /nostdlib @options /platform:x64 /optimize @refs @embedded /r:Microsoft.Web.WebView2.Core.dll /r:Microsoft.Web.WebView2.WinForms.dll GammaSetup.cs
+ dotnet $compiler /nologo /nostdlib @options /platform:x64 /optimize @refs @embedded /r:Microsoft.Web.WebView2.Core.dll /r:Microsoft.Web.WebView2.WinForms.dll GammaSetup.cs Automation.cs
  if($LASTEXITCODE){throw 'Build failed'}
 } finally {Pop-Location}
 

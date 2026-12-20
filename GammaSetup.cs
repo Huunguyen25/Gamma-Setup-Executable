@@ -445,7 +445,7 @@ class Wizard : Form
         next = ButtonAt(this, "Continue", 512, 496, 220, 46, async () => { try { await Advance(); } catch (Exception ex) { Info(ex.Message); } }, true);
 
         path.TextChanged += (o, e) => UpdatePath();
-        FormClosing += (o, e) => { if (stop != null) { e.Cancel = true; stop.Cancel(); } };
+        FormClosing += (o, e) => { if (locked && page == 3) e.Cancel = true; if (stop != null) { e.Cancel = true; stop.Cancel(); } };
         if (refreshOnShow)
             Shown += async (o, e) => { loading = sources.Refresh(); await loading; if (!IsDisposed) footer.Text = sources.Status; };
         LocationPage();
@@ -530,9 +530,22 @@ class Wizard : Form
         });
         preview = LabelAt(body, "", 3, 163, 688, 85, 10, Mint);
         UpdatePath();
-        Put(body, cleanup, 4, 255, 687, 32);
-        LabelAt(body, "Files you select or already have in Downloads are always kept.", 24, 290, 660, 30, 10, Muted);
-        LabelAt(body, "Temporary downloads use the chosen drive. Allow 150 GB for a fresh install.", 3, 323, 680, 26, 9, Muted);
+        ButtonAt(body, cli == null ? "Automatic install…" : "Use official launcher", 3,237,205,36, () => {
+            if (cli != null) cli = null;
+            else using (var picker = new OpenFileDialog {Title="Choose a trusted FaithBeam stalker-gamma.exe",Filter="GAMMA CLI|stalker-gamma.exe"})
+            {
+                if (picker.ShowDialog(this) != DialogResult.OK) return;
+                cli = picker.FileName;
+            }
+            LocationPage();
+        });
+        LabelAt(body,cli == null ? "Optional • Requires FaithBeam’s stalker-gamma.exe" : Path.GetFileName(cli) + " • Fresh install only • 150 GB",220,243,465,35,10,Muted);
+        if (cli == null) Put(body, cleanup,4,284,687,32);
+        else {
+            next.Text = "Install   →";
+            LabelAt(body,"The CLI downloads Anomaly, configures MO2 and installs mods. Local archives are skipped.",3,284,680,48,10,Mint);
+        }
+        LabelAt(body,"Official mode uses your archives and attempts DX11 first launch on fresh installs.",3,325,680,26,9,Muted);
     }
     void UpdatePath()
     {
@@ -645,22 +658,77 @@ class Wizard : Form
             return window.Target;
         }
     }
-    bool FirstRun()
+    static bool Running()
+    {
+        foreach (var proc in Process.GetProcesses())
+            using (proc)
+                try { if (proc.ProcessName.StartsWith("AnomalyDX",StringComparison.OrdinalIgnoreCase)) return true; }
+                catch (InvalidOperationException) { }
+        return false;
+    }
+    async Task FirstRun(CancellationToken token, Label detail, bool fresh)
     {
         string game = Path.Combine(root, "Anomaly");
-        if (File.Exists(Path.Combine(game, @"appdata\user.ltx")))
-            return true;
-        if (MessageBox.Show(this, "Open Anomaly from " + game + "? Click Play, reach the main menu, then exit the game.", "Initialize Anomaly", MessageBoxButtons.OKCancel) != DialogResult.OK)
-            return false;
-        Open(Path.Combine(game, packs[0].Exe));
+        string file = Path.Combine(game, @"appdata\user.ltx");
+        if (Running()) throw new Exception("Close Anomaly before continuing.");
+        if (Automation.Settings(file)) return;
+        detail.Text = "Waiting for Anomaly settings. If the menu stays open, quit normally.\nStop leaves the game running.";
+        if (fresh)
+        {
+            try
+            {
+                if (await Automation.Launch(game,token,s => detail.Text = s) && !Running()) return;
+            }
+            catch (System.ComponentModel.Win32Exception ex) { Info(ex.Message); }
+            catch (IOException ex) { Info(ex.Message); }
+        }
+        token.ThrowIfCancellationRequested();
+        if (!Running() && MessageBox.Show(this, "Start Anomaly Launcher? Click Play, reach the menu and quit normally.", "Manual first run", MessageBoxButtons.OKCancel) == DialogResult.OK)
+            Open(Path.Combine(game,packs[0].Exe));
         while (true)
         {
-            if (MessageBox.Show(this, "After reaching the Anomaly main menu and quitting the game, click OK.", "Waiting for Anomaly", MessageBoxButtons.OKCancel) != DialogResult.OK)
-                return false;
-            if (File.Exists(Path.Combine(game, @"appdata\user.ltx")) && !Process.GetProcesses().Any(pr => pr.ProcessName.StartsWith("AnomalyDX", StringComparison.OrdinalIgnoreCase)))
-                return true;
-            Info("The game is still running or has not created its settings file.");
+            token.ThrowIfCancellationRequested();
+            if (MessageBox.Show(this, "Quit Anomaly from its menu, then click OK to check appdata\\user.ltx.", "Manual first run", MessageBoxButtons.OKCancel) != DialogResult.OK)
+                throw new OperationCanceledException();
+            if (!Running() && Automation.Settings(file)) return;
+            Info("The game is still open or the settings file is missing or incomplete.");
         }
+    }
+
+    string cli;
+    async Task Automatic()
+    {
+        if (Running()) throw new Exception("Close Anomaly first.");
+        if (new DriveInfo(Path.GetPathRoot(root)).AvailableFreeSpace < 150000000000L)
+            throw new Exception("Allow 150 GB free for automatic installation.");
+        if (new[]{"Anomaly","GAMMA","Cache",".gamma-setup"}.Any(k => Directory.Exists(Path.Combine(root,k)) || File.Exists(Path.Combine(root,k))))
+            throw new Exception("Automatic mode needs a fresh destination without Anomaly, GAMMA, Cache or .gamma-setup folders.");
+        var missing = Install.Missing();
+        if (missing.Count > 0 && MessageBox.Show(this, "Could not confirm " + String.Join(", ",missing) + ". Continue?", "Runtime check",MessageBoxButtons.YesNo) != DialogResult.Yes) return;
+        locked = true;
+        try
+        {
+            Directory.CreateDirectory(root);
+            StartPage(3,"AUTOMATIC","Setting up GAMMA","Working…");
+            next.Enabled = back.Enabled = false;
+            var status = LabelAt(body,"Creating an isolated CLI profile…",3,80,680,55,14,Gold,true);
+            var detail = LabelAt(body,"",3,145,680,128,10,Muted);
+            LabelAt(body,"To interrupt the install, press Ctrl+C in the CLI console. Partial files stay on disk.",3,288,680,60,10,Muted);
+            IProgress<string> progress = new Progress<string>(msg => { if (!detail.IsDisposed) detail.Text = msg; });
+            string args = "config create --anomaly \"" + Path.Combine(root,"Anomaly") + "\" --gamma \"" + Path.Combine(root,"GAMMA") + "\" --cache \"" + Path.Combine(root,"Cache") + "\"";
+            await Task.Run(() => {
+                Automation.Run(cli,root,args,progress.Report);
+                Automation.Run(cli,root,"config",progress.Report,true);
+            });
+            status.Text = "Installing Anomaly, Mod Organizer and GAMMA mods…";
+            await Task.Run(() => Automation.Run(cli,root,"full-install",progress.Report));
+            if (!Automation.Installed(root)) throw new Exception("CLI finished but the DX11 game, MO2 configuration or mod files could not be confirmed. Inspect the install before playing.");
+            StartPage(4,"READY","GAMMA installed","Open MO2   ↗");
+            back.Text = "Close";
+            LabelAt(body,"Mod Organizer is configured for " + Path.Combine(root,"Anomaly") + ".\n\nChoose Anomaly (DX11) in Mod Organizer and click Run.",3,80,680,160,12,Mint);
+        }
+        catch { LocationPage(); throw; }
+        finally { locked = false; }
     }
     void Finish()
     {
@@ -685,11 +753,13 @@ class Wizard : Form
         {
             root = Install.Validate(path.Text);
             Install.CheckDrive(root);
+            if (cli != null) { await Automatic(); return; }
             foreach (var p in packs)
                 p.Existing = Install.Exists(root, p);
             FilesPage();
             return;
         }
+        if (page == 4) { Open(Path.Combine(root,"GAMMA","ModOrganizer.exe")); return; }
         if (page == 2)
         {
             var launcher = Path.Combine(root, "GAMMA", packs[1].Exe);
@@ -737,7 +807,8 @@ class Wizard : Form
             foreach (var p in packs)
             {
                 token.ThrowIfCancellationRequested();
-                if (!Install.Exists(root, p))
+                bool fresh = !Install.Exists(root,p);
+                if (fresh)
                 {
                     string f = p.Detect(root);
                     if (f == null)
@@ -785,8 +856,11 @@ class Wizard : Form
                     }
                 }
                 token.ThrowIfCancellationRequested();
-                if (p == packs[0] && !FirstRun())
-                    throw new OperationCanceledException();
+                if (p == packs[0])
+                {
+                    status.Text = "Checking Anomaly first run…";
+                    await FirstRun(token,detail,fresh);
+                }
             }
             Finish();
         }
@@ -795,5 +869,6 @@ class Wizard : Form
         finally { stop?.Dispose(); stop = null; locked = false; }
     }
 }
+
 
 

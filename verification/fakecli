@@ -1,0 +1,8 @@
+#!/usr/bin/python3
+import os,sys,json
+r=os.path.dirname(os.environ['STALKER_GAMMA_APPDATA'])
+assert sys.argv[-1]=='--json'
+mode=sys.argv[1]
+print(json.dumps(dict(type="profile",profile={k.lower():os.path.join(r,k) for k in ['Anomaly','Cache','GAMMA'] if mode!='wrong'})))
+if mode!='missing': print(json.dumps(dict(type="result",success=mode!='failure')))
+sys.exit(int(mode=='nonzero'))
