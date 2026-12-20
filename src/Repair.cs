@@ -274,6 +274,25 @@ static class RepairService
         return preview;
     }
 
+    // Flags only known standard ReShade binaries/config files under Anomaly/bin for optional previewed removal.
+    // Never removes user-added presets or unrelated DLLs automatically.
+    public static CleanupPreview PreviewReShadeCleanup(string installRoot, IEnumerable<string> knownInstallerOwnedNames = null)
+    {
+        var preview = new CleanupPreview { Category = "Obsolete ReShade files" };
+        string binDir = Path.Combine(installRoot, "Anomaly", "bin");
+        if (!Directory.Exists(binDir)) return preview;
+        var targets = new HashSet<string>(knownInstallerOwnedNames ?? new[] { "ReShade.ini", "ReShade.log", "ReShadePreset.ini", "dxgi.log" }, StringComparer.OrdinalIgnoreCase);
+        foreach (var file in Directory.EnumerateFiles(binDir))
+        {
+            string name = Path.GetFileName(file);
+            if (!targets.Contains(name)) continue;
+            Guard.Plain(file);
+            preview.Paths.Add(file);
+            preview.TotalBytes += new FileInfo(file).Length;
+        }
+        return preview;
+    }
+
     public static int ApplyCleanup(CleanupPreview preview, bool userConfirmed)
     {
         Guard.Require(userConfirmed, "Cleanup requires explicit user confirmation.");

@@ -110,6 +110,8 @@ sealed class Cache
     readonly DownloadOptions options;
     readonly SemaphoreSlim globalGate;
     readonly ConcurrentDictionary<string, SemaphoreSlim> hostGates = new ConcurrentDictionary<string, SemaphoreSlim>(StringComparer.OrdinalIgnoreCase);
+    readonly ConcurrentDictionary<string, SemaphoreSlim> shaGates = new ConcurrentDictionary<string, SemaphoreSlim>(StringComparer.OrdinalIgnoreCase);
+    public bool SkipRehashWhenMetadataMatches = false;
 
     public string Root { get { return root; } }
 
@@ -129,6 +131,11 @@ sealed class Cache
     SemaphoreSlim HostGate(string host)
     {
         return hostGates.GetOrAdd(host, _ => new SemaphoreSlim(Math.Max(1, options.PerHostConcurrency)));
+    }
+
+    SemaphoreSlim ShaGate(string sha)
+    {
+        return shaGates.GetOrAdd(sha, _ => new SemaphoreSlim(1, 1));
     }
 
     Dictionary<string, CacheEntryMeta> LoadIndex()
@@ -434,114 +441,112 @@ sealed class Cache
         CancellationToken token,
         Action<DownloadProgress> progress)
     {
+        return await FetchVerified(sha, local, url, limit, label, token, progress, !SkipRehashWhenMetadataMatches).ConfigureAwait(false);
+    }
+
+    public async Task<DownloadResult> FetchVerified(
+        string sha,
+        string local,
+        string url,
+        long limit,
+        string label,
+        CancellationToken token,
+        Action<DownloadProgress> progress,
+        bool forceRehash)
+    {
         Guard.Require(Regex.IsMatch(sha ?? "", @"\A[a-f0-9]{64}\z"), "Missing trusted SHA-256.");
         var path = Path.Combine(root, sha);
         token.ThrowIfCancellationRequested();
 
-        if (File.Exists(path))
-        {
-            var info = new FileInfo(path);
-            Guard.Require(info.Length <= limit && Guard.Digest(path, token) == sha, "Corrupt cache entry: " + sha);
-            return new DownloadResult { Path = path, Sha256 = sha, Size = info.Length, CacheHit = true, Resumed = false };
-        }
-
-        if (local != null) Guard.Plain(local);
-        if (local == null && (client == null || url == null))
-            throw new FileNotFoundException("Offline cache missing " + (url ?? sha) + ". Place the matching file in the selected folder.");
-
-        if (local == null && options.EnforceCatalogAllowlist)
-            Guard.Require(Catalog.Hashes.Any(x => Catalog.Raw + x.Key == url && x.Value == sha), "Unapproved source " + url);
-
-        string stablePart = Path.Combine(root, sha + ".part");
-        string stablePartMeta = stablePart + ".meta";
-        bool useStablePart = local == null && options.EnableRangeResume && !options.EnforceCatalogAllowlist;
-        string temp = useStablePart ? stablePart : (path + "." + Guid.NewGuid().ToString("N") + ".part");
-
-        bool keepPartialOnExit = false;
-        SemaphoreSlim hostGate = null;
-        bool globalHeld = false;
-        bool hostHeld = false;
-
+        // Serialize concurrent requests for the exact same SHA-256 so .part files never collide.
+        var shaGate = ShaGate(sha);
+        await shaGate.WaitAsync(token).ConfigureAwait(false);
         try
         {
-            if (local == null)
+            if (File.Exists(path))
             {
-                ValidateUrl(url);
-                await globalGate.WaitAsync(token).ConfigureAwait(false);
-                globalHeld = true;
-                hostGate = HostGate(new Uri(url).Host);
-                await hostGate.WaitAsync(token).ConfigureAwait(false);
-                hostHeld = true;
-            }
-
-            long resumeFrom = 0;
-            PartialMeta prevMeta = null;
-            if (useStablePart && File.Exists(temp) && File.Exists(stablePartMeta))
-            {
-                try
+                var info = new FileInfo(path);
+                Guard.Require(info.Length <= limit, "Corrupt cache entry: " + sha);
+                if (!forceRehash)
                 {
-                    prevMeta = new JavaScriptSerializer().Deserialize<PartialMeta>(File.ReadAllText(stablePartMeta));
-                    if (prevMeta != null && String.Equals(prevMeta.Url, url, StringComparison.Ordinal) &&
-                        String.Equals(prevMeta.ExpectedSha256, sha, StringComparison.OrdinalIgnoreCase) &&
-                        (!String.IsNullOrEmpty(prevMeta.ETag) || !String.IsNullOrEmpty(prevMeta.LastModified)))
+                    var meta = GetMetadata(sha);
+                    if (meta != null && meta.Size == info.Length && meta.LastWriteTicksUtc == info.LastWriteTimeUtc.Ticks)
                     {
-                        resumeFrom = new FileInfo(temp).Length;
-                        if (resumeFrom <= 0 || resumeFrom > limit) resumeFrom = 0;
-                    }
-                    else
-                    {
-                        prevMeta = null;
+                        Guard.Plain(path);
+                        return new DownloadResult { Path = path, Sha256 = sha, Size = info.Length, CacheHit = true, Resumed = false };
                     }
                 }
-                catch { prevMeta = null; resumeFrom = 0; }
+                Guard.Require(Guard.Digest(path, token) == sha, "Corrupt cache entry: " + sha);
+                return new DownloadResult { Path = path, Sha256 = sha, Size = info.Length, CacheHit = true, Resumed = false };
             }
 
-            bool resumed = false;
-            long totalExpected = -1;
-            long bytesReceived = 0;
+            if (local != null) Guard.Plain(local);
+            if (local == null && (client == null || url == null))
+                throw new FileNotFoundException("Offline cache missing " + (url ?? sha) + ". Place the matching file in the selected folder.");
 
-            using (var timeout = CancellationTokenSource.CreateLinkedTokenSource(token))
+            if (local == null && options.EnforceCatalogAllowlist)
+                Guard.Require(Catalog.Hashes.Any(x => Catalog.Raw + x.Key == url && x.Value == sha), "Unapproved source " + url);
+
+            string stablePart = Path.Combine(root, sha + ".part");
+            string stablePartMeta = stablePart + ".meta";
+            bool useStablePart = local == null && options.EnableRangeResume && !options.EnforceCatalogAllowlist;
+            string temp = useStablePart ? stablePart : (path + "." + Guid.NewGuid().ToString("N") + ".part");
+
+            bool keepPartialOnExit = false;
+            SemaphoreSlim hostGate = null;
+            bool globalHeld = false;
+            bool hostHeld = false;
+
+            try
             {
-                timeout.CancelAfter(options.StallTimeout);
-                HttpResponseMessage response = null;
-                try
+                if (local == null)
                 {
-                    if (local == null)
+                    ValidateUrl(url);
+                    await globalGate.WaitAsync(token).ConfigureAwait(false);
+                    globalHeld = true;
+                    hostGate = HostGate(new Uri(url).Host);
+                    await hostGate.WaitAsync(token).ConfigureAwait(false);
+                    hostHeld = true;
+                }
+
+                long resumeFrom = 0;
+                PartialMeta prevMeta = null;
+                if (useStablePart && File.Exists(temp) && File.Exists(stablePartMeta))
+                {
+                    try
                     {
-                        response = await SendWithRedirectsAndRetries(url, resumeFrom, prevMeta, timeout.Token).ConfigureAwait(false);
-                        // Handle 416 Range Not Satisfiable by restarting from byte 0.
-                        if (response.StatusCode == HttpStatusCode.RequestedRangeNotSatisfiable && resumeFrom > 0)
+                        prevMeta = new JavaScriptSerializer().Deserialize<PartialMeta>(File.ReadAllText(stablePartMeta));
+                        if (prevMeta != null && String.Equals(prevMeta.Url, url, StringComparison.Ordinal) &&
+                            String.Equals(prevMeta.ExpectedSha256, sha, StringComparison.OrdinalIgnoreCase) &&
+                            (!String.IsNullOrEmpty(prevMeta.ETag) || !String.IsNullOrEmpty(prevMeta.LastModified)))
                         {
-                            response.Dispose();
-                            resumeFrom = 0;
-                            prevMeta = null;
-                            if (File.Exists(temp)) File.Delete(temp);
-                            if (File.Exists(stablePartMeta)) File.Delete(stablePartMeta);
-                            response = await SendWithRedirectsAndRetries(url, 0, null, timeout.Token).ConfigureAwait(false);
+                            resumeFrom = new FileInfo(temp).Length;
+                            if (resumeFrom <= 0 || resumeFrom > limit) resumeFrom = 0;
                         }
-
-                        if (response.StatusCode == HttpStatusCode.PartialContent && resumeFrom > 0 && prevMeta != null)
+                        else
                         {
-                            long start, end, total;
-                            var cr = response.Content.Headers.ContentRange != null ? response.Content.Headers.ContentRange.ToString() : null;
-                            string curEtag = IsStrongETag(response.Headers.ETag) ? response.Headers.ETag.Tag : null;
-                            string curMod = response.Content.Headers.LastModified.HasValue ? response.Content.Headers.LastModified.Value.ToString("R") : null;
-                            bool validatorMatches =
-                                (!String.IsNullOrEmpty(prevMeta.ETag) && String.Equals(prevMeta.ETag, curEtag, StringComparison.Ordinal)) ||
-                                (String.IsNullOrEmpty(prevMeta.ETag) && !String.IsNullOrEmpty(prevMeta.LastModified) && String.Equals(prevMeta.LastModified, curMod, StringComparison.Ordinal));
-                            bool rangeValid = TryParseContentRange(cr, out start, out end, out total) &&
-                                start == resumeFrom &&
-                                total <= limit &&
-                                (prevMeta.TotalLength <= 0 || prevMeta.TotalLength == total);
+                            prevMeta = null;
+                        }
+                    }
+                    catch { prevMeta = null; resumeFrom = 0; }
+                }
 
-                            if (rangeValid && validatorMatches)
+                bool resumed = false;
+                long totalExpected = -1;
+                long bytesReceived = 0;
+
+                using (var timeout = CancellationTokenSource.CreateLinkedTokenSource(token))
+                {
+                    timeout.CancelAfter(options.StallTimeout);
+                    HttpResponseMessage response = null;
+                    try
+                    {
+                        if (local == null)
+                        {
+                            response = await SendWithRedirectsAndRetries(url, resumeFrom, prevMeta, timeout.Token).ConfigureAwait(false);
+                            // Handle 416 Range Not Satisfiable by restarting from byte 0.
+                            if (response.StatusCode == HttpStatusCode.RequestedRangeNotSatisfiable && resumeFrom > 0)
                             {
-                                resumed = true;
-                                totalExpected = total;
-                            }
-                            else
-                            {
-                                // Remote content changed or invalid Content-Range: restart cleanly from byte 0.
                                 response.Dispose();
                                 resumeFrom = 0;
                                 prevMeta = null;
@@ -549,137 +554,171 @@ sealed class Cache
                                 if (File.Exists(stablePartMeta)) File.Delete(stablePartMeta);
                                 response = await SendWithRedirectsAndRetries(url, 0, null, timeout.Token).ConfigureAwait(false);
                             }
-                        }
 
-                        if (!resumed)
-                        {
-                            Guard.Require(response.StatusCode == HttpStatusCode.OK, "Source returned " + response.StatusCode + " for " + url);
-                            resumeFrom = 0;
-                            if (response.Content.Headers.ContentLength.HasValue)
+                            if (response.StatusCode == HttpStatusCode.PartialContent && resumeFrom > 0 && prevMeta != null)
                             {
-                                totalExpected = response.Content.Headers.ContentLength.Value;
-                                Guard.Require(totalExpected <= limit, "Source exceeds size limit.");
-                            }
-                            if (useStablePart)
-                            {
-                                string etag = IsStrongETag(response.Headers.ETag) ? response.Headers.ETag.Tag : null;
-                                string lastMod = response.Content.Headers.LastModified.HasValue ? response.Content.Headers.LastModified.Value.ToString("R") : null;
-                                if (!String.IsNullOrEmpty(etag) || !String.IsNullOrEmpty(lastMod))
+                                long start, end, total;
+                                var cr = response.Content.Headers.ContentRange != null ? response.Content.Headers.ContentRange.ToString() : null;
+                                string curEtag = IsStrongETag(response.Headers.ETag) ? response.Headers.ETag.Tag : null;
+                                string curMod = response.Content.Headers.LastModified.HasValue ? response.Content.Headers.LastModified.Value.ToString("R") : null;
+                                bool validatorMatches =
+                                    (!String.IsNullOrEmpty(prevMeta.ETag) && String.Equals(prevMeta.ETag, curEtag, StringComparison.Ordinal)) ||
+                                    (String.IsNullOrEmpty(prevMeta.ETag) && !String.IsNullOrEmpty(prevMeta.LastModified) && String.Equals(prevMeta.LastModified, curMod, StringComparison.Ordinal));
+                                bool rangeValid = TryParseContentRange(cr, out start, out end, out total) &&
+                                    start == resumeFrom &&
+                                    total <= limit &&
+                                    (prevMeta.TotalLength <= 0 || prevMeta.TotalLength == total);
+
+                                if (rangeValid && validatorMatches)
                                 {
-                                    Guard.AtomicWriteAllText(stablePartMeta, new JavaScriptSerializer().Serialize(new PartialMeta
+                                    resumed = true;
+                                    totalExpected = total;
+                                }
+                                else
+                                {
+                                    response.Dispose();
+                                    resumeFrom = 0;
+                                    prevMeta = null;
+                                    if (File.Exists(temp)) File.Delete(temp);
+                                    if (File.Exists(stablePartMeta)) File.Delete(stablePartMeta);
+                                    response = await SendWithRedirectsAndRetries(url, 0, null, timeout.Token).ConfigureAwait(false);
+                                }
+                            }
+
+                            if (!resumed)
+                            {
+                                Guard.Require(response.StatusCode == HttpStatusCode.OK, "Source returned " + response.StatusCode + " for " + url);
+                                resumeFrom = 0;
+                                if (response.Content.Headers.ContentLength.HasValue)
+                                {
+                                    totalExpected = response.Content.Headers.ContentLength.Value;
+                                    Guard.Require(totalExpected <= limit, "Source exceeds size limit.");
+                                }
+                                if (useStablePart)
+                                {
+                                    string etag = IsStrongETag(response.Headers.ETag) ? response.Headers.ETag.Tag : null;
+                                    string lastMod = response.Content.Headers.LastModified.HasValue ? response.Content.Headers.LastModified.Value.ToString("R") : null;
+                                    if (!String.IsNullOrEmpty(etag) || !String.IsNullOrEmpty(lastMod))
                                     {
-                                        Url = url,
-                                        ETag = etag,
-                                        LastModified = lastMod,
-                                        TotalLength = totalExpected,
-                                        ExpectedSha256 = sha
-                                    }));
+                                        Guard.AtomicWriteAllText(stablePartMeta, new JavaScriptSerializer().Serialize(new PartialMeta
+                                        {
+                                            Url = url,
+                                            ETag = etag,
+                                            LastModified = lastMod,
+                                            TotalLength = totalExpected,
+                                            ExpectedSha256 = sha
+                                        }));
+                                    }
                                 }
                             }
                         }
-                    }
-                    else
-                    {
-                        totalExpected = new FileInfo(local).Length;
-                        Guard.Require(totalExpected <= limit, "Source exceeds size limit.");
-                    }
-
-                    long remaining = limit - resumeFrom;
-                    bytesReceived = resumeFrom;
-                    var sw = Stopwatch.StartNew();
-                    long bytesThisSession = 0;
-                    var throttleStart = Stopwatch.StartNew();
-
-                    var mode = resumed ? FileMode.Append : FileMode.Create;
-                    using (var input = local != null ? File.OpenRead(local) : await response.Content.ReadAsStreamAsync().ConfigureAwait(false))
-                    using (var output = File.Open(temp, mode, FileAccess.Write, FileShare.None))
-                    {
-                        byte[] buffer = new byte[131072];
-                        int n;
-                        while ((n = await input.ReadAsync(buffer, 0, buffer.Length, timeout.Token).ConfigureAwait(false)) != 0)
+                        else
                         {
-                            timeout.CancelAfter(options.StallTimeout);
-                            Guard.Require(n <= remaining, "Source exceeds size limit.");
-                            remaining -= n;
-                            bytesReceived += n;
-                            bytesThisSession += n;
-                            await output.WriteAsync(buffer, 0, n, token).ConfigureAwait(false);
+                            totalExpected = new FileInfo(local).Length;
+                            Guard.Require(totalExpected <= limit, "Source exceeds size limit.");
+                        }
 
-                            if (options.BytesPerSecondLimit > 0)
-                            {
-                                double expectedMs = (bytesThisSession * 1000.0) / options.BytesPerSecondLimit;
-                                double waitMs = expectedMs - throttleStart.Elapsed.TotalMilliseconds;
-                                if (waitMs > 5)
-                                    await Task.Delay(TimeSpan.FromMilliseconds(Math.Min(waitMs, 500)), token).ConfigureAwait(false);
-                            }
+                        long remaining = limit - resumeFrom;
+                        bytesReceived = resumeFrom;
+                        var sw = Stopwatch.StartNew();
+                        long bytesThisSession = 0;
+                        var throttleStart = Stopwatch.StartNew();
 
-                            if (progress != null)
+                        var mode = resumed ? FileMode.Append : FileMode.Create;
+                        using (var input = local != null ? File.OpenRead(local) : await response.Content.ReadAsStreamAsync().ConfigureAwait(false))
+                        using (var output = File.Open(temp, mode, FileAccess.Write, FileShare.None))
+                        {
+                            byte[] buffer = new byte[131072];
+                            int n;
+                            while ((n = await input.ReadAsync(buffer, 0, buffer.Length, timeout.Token).ConfigureAwait(false)) != 0)
                             {
-                                double elapsedSec = Math.Max(0.05, sw.Elapsed.TotalSeconds);
-                                double speed = bytesThisSession / elapsedSec;
-                                TimeSpan? eta = null;
-                                if (totalExpected > 0 && speed > 0 && bytesReceived <= totalExpected)
-                                    eta = TimeSpan.FromSeconds((totalExpected - bytesReceived) / speed);
-                                progress(new DownloadProgress
+                                timeout.CancelAfter(options.StallTimeout);
+                                Guard.Require(n <= remaining, "Source exceeds size limit.");
+                                remaining -= n;
+                                bytesReceived += n;
+                                bytesThisSession += n;
+                                await output.WriteAsync(buffer, 0, n, token).ConfigureAwait(false);
+
+                                if (options.BytesPerSecondLimit > 0)
                                 {
-                                    Label = label ?? Path.GetFileName(url ?? local),
-                                    Url = url,
-                                    BytesReceived = bytesReceived,
-                                    TotalBytes = totalExpected,
-                                    BytesPerSecond = speed,
-                                    Eta = eta,
-                                    Resumed = resumed
-                                });
+                                    double expectedMs = (bytesThisSession * 1000.0) / options.BytesPerSecondLimit;
+                                    double waitMs = expectedMs - throttleStart.Elapsed.TotalMilliseconds;
+                                    if (waitMs > 5)
+                                        await Task.Delay(TimeSpan.FromMilliseconds(Math.Min(waitMs, 500)), token).ConfigureAwait(false);
+                                }
+
+                                if (progress != null)
+                                {
+                                    double elapsedSec = Math.Max(0.05, sw.Elapsed.TotalSeconds);
+                                    double speed = bytesThisSession / elapsedSec;
+                                    TimeSpan? eta = null;
+                                    if (totalExpected > 0 && speed > 0 && bytesReceived <= totalExpected)
+                                        eta = TimeSpan.FromSeconds((totalExpected - bytesReceived) / speed);
+                                    progress(new DownloadProgress
+                                    {
+                                        Label = label ?? Path.GetFileName(url ?? local),
+                                        Url = url,
+                                        BytesReceived = bytesReceived,
+                                        TotalBytes = totalExpected,
+                                        BytesPerSecond = speed,
+                                        Eta = eta,
+                                        Resumed = resumed
+                                    });
+                                }
                             }
                         }
+
+                        if (totalExpected > 0)
+                            Guard.Require(bytesReceived == totalExpected, "Incomplete download for " + (local ?? url));
                     }
+                    catch (OperationCanceledException) when (useStablePart && options.PreservePartialOnCancel)
+                    {
+                        keepPartialOnExit = true;
+                        throw;
+                    }
+                    finally
+                    {
+                        if (response != null) response.Dispose();
+                    }
+                }
 
-                    if (totalExpected > 0)
-                        Guard.Require(bytesReceived == totalExpected, "Incomplete download for " + (local ?? url));
-                }
-                catch (OperationCanceledException) when (useStablePart && options.PreservePartialOnCancel)
+                Guard.Require(Guard.Digest(temp, token) == sha, "SHA-256 mismatch for " + (local ?? url));
+                token.ThrowIfCancellationRequested();
+                if (File.Exists(path)) File.Delete(path);
+                File.Move(temp, path);
+                if (useStablePart && File.Exists(stablePartMeta))
                 {
-                    keepPartialOnExit = true;
-                    throw;
+                    try { File.Delete(stablePartMeta); } catch { }
                 }
-                finally
+
+                var finalInfo = new FileInfo(path);
+                SaveIndexEntry(new CacheEntryMeta
                 {
-                    if (response != null) response.Dispose();
+                    Sha256 = sha,
+                    Size = finalInfo.Length,
+                    LastWriteTicksUtc = finalInfo.LastWriteTimeUtc.Ticks,
+                    SourceUrl = url,
+                    UserSupplied = local != null,
+                    Protected = false,
+                    AddedUtc = DateTime.UtcNow.ToString("o")
+                });
+
+                return new DownloadResult { Path = path, Sha256 = sha, Size = finalInfo.Length, CacheHit = false, Resumed = resumed };
+            }
+            finally
+            {
+                if (hostHeld && hostGate != null) hostGate.Release();
+                if (globalHeld) globalGate.Release();
+                if (!keepPartialOnExit)
+                {
+                    if (File.Exists(temp)) { try { File.Delete(temp); } catch { } }
+                    if (useStablePart && File.Exists(stablePartMeta)) { try { File.Delete(stablePartMeta); } catch { } }
                 }
             }
-
-            Guard.Require(Guard.Digest(temp, token) == sha, "SHA-256 mismatch for " + (local ?? url));
-            token.ThrowIfCancellationRequested();
-            if (File.Exists(path)) File.Delete(path);
-            File.Move(temp, path);
-            if (useStablePart && File.Exists(stablePartMeta))
-            {
-                try { File.Delete(stablePartMeta); } catch { }
-            }
-
-            var finalInfo = new FileInfo(path);
-            SaveIndexEntry(new CacheEntryMeta
-            {
-                Sha256 = sha,
-                Size = finalInfo.Length,
-                LastWriteTicksUtc = finalInfo.LastWriteTimeUtc.Ticks,
-                SourceUrl = url,
-                UserSupplied = local != null,
-                Protected = false,
-                AddedUtc = DateTime.UtcNow.ToString("o")
-            });
-
-            return new DownloadResult { Path = path, Sha256 = sha, Size = finalInfo.Length, CacheHit = false, Resumed = resumed };
         }
         finally
         {
-            if (hostHeld && hostGate != null) hostGate.Release();
-            if (globalHeld) globalGate.Release();
-            if (!keepPartialOnExit)
-            {
-                if (File.Exists(temp)) { try { File.Delete(temp); } catch { } }
-                if (useStablePart && File.Exists(stablePartMeta)) { try { File.Delete(stablePartMeta); } catch { } }
-            }
+            shaGate.Release();
         }
     }
 }

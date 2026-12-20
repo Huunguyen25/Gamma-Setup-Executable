@@ -258,5 +258,100 @@ static class LifecycleTests
         Assert(pbOut.Journal.Completed && pbOut.DedupedSkipped == 1 && pbOut.UserLtxResult != null &&
                mergedLtx.Contains("renderer renderer_r3") && mergedLtx.Contains("custom_bind 1"),
                "PlanBuilder executes full Cache -> Journal -> InstallJob -> UserLtx merge pipeline");
+
+        // 17. ArchiveOptions.ExpectedMd5 enforces compatibility check when provided.
+        string md5BadOut = Path.Combine(dir, "md5_bad");
+        bool md5Rejected = false;
+        try
+        {
+            new SevenZip(sevenZipPath).Extract(plan.Anomaly.LocalPath, plan.Anomaly.Hash, md5BadOut,
+                new ArchiveOptions { ExpandedBudget = 100000, ExpectedMd5 = new string('0', 32) }, none);
+        }
+        catch (InvalidDataException) { md5Rejected = true; }
+        Assert(md5Rejected && !Directory.Exists(md5BadOut), "ArchiveOptions.ExpectedMd5 rejects mismatched MD5");
+
+        // 18. Cache fast-path skips re-hash when metadata matches; forceRehash detects corruption.
+        string fpCacheDir = Path.Combine(dir, "fp_cache");
+        var fpCache = new Cache(fpCacheDir, null) { SkipRehashWhenMetadataMatches = true };
+        fpCache.FetchVerified(dummySha, dummyFile, null, 100000, "dummy", none, null, true).GetAwaiter().GetResult();
+        var fastHit = fpCache.FetchVerified(dummySha, null, null, 100000, "dummy", none, null, false).GetAwaiter().GetResult();
+        Assert(fastHit.CacheHit, "Cache fast-path returns verified hit when metadata matches");
+        File.WriteAllText(Path.Combine(fpCacheDir, dummySha), "CORRUPT!!!");
+        bool caughtTamper = false;
+        try { fpCache.FetchVerified(dummySha, null, null, 100000, "dummy", none, null, true).GetAwaiter().GetResult(); }
+        catch (InvalidDataException) { caughtTamper = true; }
+        Assert(caughtTamper, "Cache forceRehash detects tampered entry");
+
+        // 19. PlanBuilder 4-tier recovery ladder: failing official URL falls back to verified mirror, then manual fallback report.
+        byte[] mirrorPayload = Encoding.UTF8.GetBytes("mirror-verified-body");
+        string mirrorSha = Guard.Hash(new MemoryStream(mirrorPayload), none);
+        string mirrorCacheDir = Path.Combine(dir, "mirror_cache");
+        var mirrorHandler = new RangeMockHandler
+        {
+            Responder = req => req.RequestUri.Host == "github.com"
+                ? new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(mirrorPayload) }
+                : new HttpResponseMessage(HttpStatusCode.ServiceUnavailable)
+        };
+        using (var mClient = new HttpClient(mirrorHandler))
+        {
+            var mCache = new Cache(mirrorCacheDir, mClient, new DownloadOptions { EnforceCatalogAllowlist = false, BackoffBaseMs = 5, MaxRetries = 0 });
+            var failReq = new ResolvedPipelineRequest
+            {
+                InstallRoot = Path.Combine(dir, "mirror_inst_fail"),
+                CacheDir = mirrorCacheDir,
+                Revision = plan.Revision,
+                MakerHash = plan.MakerHash,
+                ProfileHash = plan.ProfileHash,
+                DefaultHash = plan.DefaultHash,
+                Anomaly = new TrustedSourceSpec { Id = "anomaly", Kind = "Anomaly", Label = "Anomaly", LocalPath = plan.Anomaly.LocalPath, ExpectedSha256 = plan.Anomaly.Hash, SizeLimit = 100000, ExpandedLimit = 100000 },
+                Organizer = new TrustedSourceSpec { Id = "mo2", Kind = "MO2", Label = "MO2", LocalPath = plan.Organizer.LocalPath, ExpectedSha256 = plan.Organizer.Hash, SizeLimit = 100000, ExpandedLimit = 100000 },
+                Gamma = new TrustedSourceSpec
+                {
+                    Id = "gamma",
+                    Kind = "Repo",
+                    Label = "GammaMissing",
+                    Url = "https://www.moddb.com/unavailable",
+                    VerifiedMirrorUrls = new List<string> { "https://raw.githubusercontent.com/Grokitach/missing" },
+                    ExpectedSha256 = new string('d', 64),
+                    SizeLimit = 100000,
+                    ExpandedLimit = 100000
+                }
+            };
+            var failOut = PlanBuilder.AcquireAndInstallAsync(failReq, mCache, new SevenZip(sevenZipPath), none, _ => { }).GetAwaiter().GetResult();
+            Assert(!failOut.Succeeded && failOut.Failures.Count == 1 &&
+                   failOut.Failures[0].AttemptedTiers.Contains(RecoveryTier.OfficialSource) &&
+                   failOut.Failures[0].AttemptedTiers.Contains(RecoveryTier.VerifiedMirror) &&
+                   failOut.Failures[0].AttemptedTiers.Contains(RecoveryTier.ManualFallback) &&
+                   !Directory.Exists(failReq.InstallRoot),
+                   "PlanBuilder recovery ladder tries Official -> Mirror -> ManualFallback without partial install");
+        }
+
+        // 20. InstallProfileRegistry overlap rejection & Mo2ModManager safe toggle with backup.
+        string regPath = Path.Combine(dir, "profiles.json");
+        var reg = new InstallProfileRegistry();
+        reg.AddOrUpdate(new InstallProfileEntry { Name = "Stable", Channel = "Stable", InstallRoot = dest });
+        bool overlapRejected = false;
+        try { reg.AddOrUpdate(new InstallProfileEntry { Name = "Nested", Channel = "Custom", InstallRoot = Path.Combine(dest, "sub") }); }
+        catch (InvalidDataException) { overlapRejected = true; }
+        reg.Save(regPath);
+        Assert(overlapRejected && InstallProfileRegistry.Load(regPath).Profiles.Count == 1,
+            "InstallProfileRegistry persists profiles and rejects overlapping paths");
+
+        string modlistFile = Mo2ModManager.ModListPath(dest);
+        string mlBackupDir = Path.Combine(dir, "ml_backups");
+        Mo2ModManager.SetEnabled(modlistFile, "2- One - A", false, mlBackupDir);
+        var modsAfterToggle = Mo2ModManager.ReadMods(modlistFile);
+        Assert(modsAfterToggle.First(m => m.Name == "2- One - A").Enabled == false &&
+               Directory.GetFiles(mlBackupDir, "modlist-*.bak").Length == 1,
+               "Mo2ModManager toggles mod enabled state safely with backup");
+
+        // 21. ReShade cleanup preview targets only known ReShade files and leaves custom DLLs intact.
+        string binDir = Path.Combine(dest, "Anomaly", "bin");
+        File.WriteAllText(Path.Combine(binDir, "ReShade.ini"), "[GENERAL]");
+        File.WriteAllText(Path.Combine(binDir, "custom_user_tool.dll"), "keep");
+        var rsPreview = RepairService.PreviewReShadeCleanup(dest);
+        Assert(rsPreview.Paths.Count == 1 && Path.GetFileName(rsPreview.Paths[0]) == "ReShade.ini" &&
+               File.Exists(Path.Combine(binDir, "custom_user_tool.dll")),
+               "PreviewReShadeCleanup flags only known ReShade files");
     }
 }

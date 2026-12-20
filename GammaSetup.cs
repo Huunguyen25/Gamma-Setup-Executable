@@ -369,10 +369,85 @@ class Wizard : Form
 
         ButtonAt(body, "Preview / Repair", 2, 218, 220, 40, () => PreviewAndRepair());
 
-        LabelAt(body, "Note: Live installation remains gated until MO2 v2.5.2 SHA-256, special repo overlays, missing GitHub digests, unmatched profile entries, and .rar extraction support are verified in an authorized Windows test.",
-            2, 266, 686, 56, 9, Gold);
+        ButtonAt(body, "ReShade cleanup", 236, 218, 220, 40, () =>
+        {
+            string dir = Install.Validate(path.Text);
+            var previewInfo = RepairService.PreviewReShadeCleanup(dir);
+            if (previewInfo.Paths.Count == 0) { Info("No known obsolete ReShade files found in Anomaly/bin."); return; }
+            var ans = MessageBox.Show(this,
+                "Remove " + previewInfo.Paths.Count + " standard ReShade file(s) (" + StoragePreflight.FormatBytes(previewInfo.TotalBytes) + ")?\r\n" +
+                String.Join("\r\n", previewInfo.Paths.Select(p => Path.GetFileName(p))) + "\r\nCustom shaders/presets are untouched.",
+                "Confirm ReShade cleanup", MessageBoxButtons.YesNo, MessageBoxIcon.Question);
+            if (ans == DialogResult.Yes)
+            {
+                int n = RepairService.ApplyCleanup(previewInfo, true);
+                Log("Removed " + n + " ReShade file(s).");
+                Info("Removed " + n + " ReShade file(s).");
+            }
+        });
+
+        ButtonAt(body, "Import offline bundle", 470, 218, 220, 40, () =>
+        {
+            string dir = Install.Validate(path.Text);
+            using (var dialog = new FolderBrowserDialog { Description = "Select exported offline bundle folder (contains bundle.json)" })
+            {
+                if (dialog.ShowDialog(this) != DialogResult.OK) return;
+                var report = UpdaterService.ImportOfflineBundle(dialog.SelectedPath, ActiveCacheDir(dir), CancellationToken.None);
+                Log("Offline bundle import: " + report.ImportedCount + " imported, " + report.MissingArchives.Count + " missing.");
+                Info("Imported: " + report.ImportedCount + "\r\nAlready cached: " + report.AlreadyCachedCount +
+                    "\r\nMissing: " + report.MissingArchives.Count + "\r\nCorrupt: " + report.CorruptArchives.Count +
+                    (report.MissingArchives.Count == 0 ? "" : "\r\n\r\nMissing:\r\n- " + String.Join("\r\n- ", report.MissingArchives.Take(6))));
+            }
+        });
+
+        ButtonAt(body, "Saved profiles", 2, 266, 220, 38, () =>
+        {
+            string dir = TryValidatePath();
+            string regPath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "GammaSetup", "profiles.json");
+            var reg = InstallProfileRegistry.Load(regPath);
+            if (reg.Profiles.Count == 0)
+            {
+                if (dir != null)
+                {
+                    var ans = MessageBox.Show(this, "No saved install profiles yet. Register this folder as 'Default'?\r\n" + dir,
+                        "Register install profile", MessageBoxButtons.YesNo, MessageBoxIcon.Question);
+                    if (ans == DialogResult.Yes)
+                    {
+                        reg.AddOrUpdate(new InstallProfileEntry { Name = "Default", Channel = "Custom", InstallRoot = dir, CacheDir = ActiveCacheDir(dir), CacheMode = cacheMode, LastRevision = Catalog.Revision });
+                        reg.Save(regPath);
+                        Info("Saved profile 'Default' -> " + dir);
+                    }
+                }
+                else Info("No saved install profiles yet.");
+                return;
+            }
+            var summary = String.Join("\r\n", reg.Profiles.Select(p => "- " + p.Name + " [" + p.Channel + "]: " + p.InstallRoot));
+            var mo2 = dir != null ? InstallProfileRegistry.ListMo2Profiles(dir) : new List<string>();
+            Info("Saved profiles:\r\n" + summary + (mo2.Count == 0 ? "" : "\r\n\r\nMO2 profiles here: " + String.Join(", ", mo2)));
+        });
+
+        ButtonAt(body, "Restore backup", 236, 266, 220, 38, () =>
+        {
+            string dir = Install.Validate(path.Text);
+            string backupRoot = Path.Combine(ActiveCacheDir(dir), "backups");
+            if (!Directory.Exists(backupRoot)) { Info("No backups folder found yet."); return; }
+            var stamps = Directory.GetDirectories(backupRoot, "settings-*").OrderByDescending(d => d).ToArray();
+            if (stamps.Length == 0) { Info("No settings backups found in " + backupRoot); return; }
+            string latest = stamps[0];
+            var ans = MessageBox.Show(this, "Restore latest settings backup?\r\n" + Path.GetFileName(latest),
+                "Confirm settings restore", MessageBoxButtons.YesNo, MessageBoxIcon.Question);
+            if (ans == DialogResult.Yes)
+            {
+                int n = McmBackup.RestoreUserState(latest, dir, CancellationToken.None);
+                Log("Restored " + n + " settings file(s) from " + Path.GetFileName(latest));
+                Info("Restored " + n + " settings file(s).");
+            }
+        });
+
+        LabelAt(body, "Live install remains gated until MO2 v2.5.2 SHA-256, special repo overlays, 24 GitHub digests, unmatched profile entries, and .rar extraction support are verified on Windows.",
+            470, 266, 220, 74, 8, Gold);
         if (target != null)
-            LabelAt(body, "Active path: " + target + "\r\nCache: " + ActiveCacheDir(target), 2, 318, 686, 36, 9, Muted);
+            LabelAt(body, "Active path: " + target + "\r\nCache: " + ActiveCacheDir(target), 2, 314, 456, 36, 9, Muted);
     }
 
     void PreviewAndRepair()
@@ -436,7 +511,8 @@ class Wizard : Form
         bool localOnly = offline.Checked;
         StartPage(2, "CHECKS", verify ? "Verifying managed files" : "Reviewing pinned sources", "Checking…");
         next.Enabled = false;
-        var status = LabelAt(body, "Checking the destination…", 3, 88, 680, 190, 11, Mint);
+        var status = LabelAt(body, "Checking the destination…", 3, 76, 680, 160, 11, Mint);
+        var bar = Put(body, new ProgressBar { Style = ProgressBarStyle.Marquee, MarqueeAnimationSpeed = 25 }, 3, 252, 680, 16);
         stop = new CancellationTokenSource();
         var token = stop.Token;
         IProgress<string> progress = new Progress<string>(s => { Log(s); if (body.Controls.Contains(status)) status.Text = s; });

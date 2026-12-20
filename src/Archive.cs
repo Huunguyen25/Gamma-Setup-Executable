@@ -220,6 +220,9 @@ sealed class SevenZip
         using (var input = File.Open(source, FileMode.Open, FileAccess.Read, FileShare.Read))
         {
             Guard.Require(Guard.Hash(input, token) == hash, "SHA-256 mismatch: " + Path.GetFileName(source));
+            if (!String.IsNullOrEmpty(options.ExpectedMd5))
+                Guard.Require(Guard.Md5Digest(source, token).Equals(options.ExpectedMd5, StringComparison.OrdinalIgnoreCase),
+                    "MD5 compatibility mismatch: " + Path.GetFileName(source));
             var listing = new List<string>();
             string typePart = String.IsNullOrEmpty(typeArg) ? "" : " " + typeArg;
             string cmdArgs = typePart + " -sccUTF-8 -- \"" + source + "\"";
@@ -266,6 +269,9 @@ sealed class SevenZip
         using (var input = File.Open(source, FileMode.Open, FileAccess.Read, FileShare.Read))
         {
             Guard.Require(Guard.Hash(input, token) == hash, "SHA-256 mismatch: " + Path.GetFileName(source));
+            if (!String.IsNullOrEmpty(options.ExpectedMd5))
+                Guard.Require(Guard.Md5Digest(source, token).Equals(options.ExpectedMd5, StringComparison.OrdinalIgnoreCase),
+                    "MD5 compatibility mismatch: " + Path.GetFileName(source));
             input.Position = 0;
             using (var zip = new ZipArchive(input, ZipArchiveMode.Read, true))
             {
