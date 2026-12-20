@@ -46,6 +46,14 @@ static class Install
                 return Convert.ToInt32(row["DiskNumber"]);
         return -1;
     }
+    public static string ResolveLocation(string input)
+    {
+        string raw=(input??"").Trim().Replace('/','\\');
+        if(Regex.IsMatch(raw,@"^[a-zA-Z]:$")) raw+="\\";
+        if(!Regex.IsMatch(raw,@"^[a-zA-Z]:\\") || raw.Substring(2).Contains(":"))
+            throw new IOException("Choose a local drive or folder.");
+        return Validate(LiveSupport.ChooseRoot(raw));
+    }
     public static string Validate(string path)
     {
         path = path.Trim();
@@ -83,11 +91,12 @@ class Wizard : Form
 {
     public static readonly Color Bg = Color.FromArgb(20, 25, 26), Gold = Color.FromArgb(245, 191, 77), Card = Color.FromArgb(33, 40, 41), Muted = Color.FromArgb(171, 186, 184), Mint = Color.FromArgb(136, 214, 173);
     readonly Panel body = new Panel { Location = new Point(38, 122), Size = new Size(694, 355) };
-    readonly TextBox path = new TextBox { Text = LiveSupport.ChooseRoot(@"C:\Games"), BackColor = Card, ForeColor = Color.White, BorderStyle = BorderStyle.None, Font = new Font("Segoe UI", 12) };
+    readonly TextBox path = new TextBox { Text = Path.Combine(@"C:\Games",LiveSupport.ParentFolder), BackColor = Card, ForeColor = Color.White, BorderStyle = BorderStyle.None, Font = new Font("Segoe UI", 12) };
     readonly Button back, next;
     readonly Label step;
     readonly List<string> recentLogs = new List<string>();
-    string root, customCacheDir, archive;
+    public string SelectedLocation { get { return TryValidatePath(); } }
+    string root, archive;
     readonly Dictionary<string,string> selectedFiles=new Dictionary<string,string>(StringComparer.OrdinalIgnoreCase);
     int page; // 0=Home, 1=Results, 2=Progress, 3=Maintenance
     bool showAdvanced;
@@ -95,8 +104,10 @@ class Wizard : Form
     CancellationTokenSource stop;
     readonly CheckBox offline = new CheckBox { Text = "Offline source check only", ForeColor = Color.White };
 
-    public Wizard()
+    public Wizard(string initialPath=null)
     {
+        if(!String.IsNullOrWhiteSpace(initialPath))
+            try {path.Text=Install.ResolveLocation(initialPath);} catch {}
         Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath);
         Text = "GAMMA Setup";
         AutoScaleMode = AutoScaleMode.None;
@@ -114,7 +125,7 @@ class Wizard : Form
         step.TextAlign = ContentAlignment.MiddleRight;
         Controls.Add(body);
         LabelAt(this, "Advanced independent installer  •  Beta", 38, 499, 340, 40, 9, Muted);
-        back = ButtonAt(this, "Close", 386, 496, 112, 46, () =>
+        back = ButtonAt(this, "← Standard", 386, 496, 112, 46, () =>
         {
             if (stop != null) { stop.Cancel(); back.Enabled = false; }
             else if (page == 1 || page == 3) LocationPage();
@@ -127,6 +138,7 @@ class Wizard : Form
         }, true);
 
         path.TextChanged += (o, e) => { selectedFiles.Clear(); UpdatePath(); };
+        path.Validated += (o,e) => { try { path.Text=Install.ResolveLocation(path.Text); } catch { } };
         FormClosing += (o, e) => { if (stop != null) { e.Cancel = true; stop.Cancel(); } };
         LocationPage();
     }
@@ -142,7 +154,7 @@ class Wizard : Form
 
     string ActiveCacheDir(string installRoot)
     {
-        return String.IsNullOrEmpty(customCacheDir) ? Path.Combine(installRoot, ".gamma-cache") : customCacheDir;
+        return LiveSupport.CacheDir(installRoot);
     }
 
     protected override void OnPaint(PaintEventArgs e)
@@ -203,7 +215,7 @@ class Wizard : Form
         page = n;
         step.Text = "0" + (n == 3 ? 2 : n == 1 ? 3 : n == 2 ? 2 : 1) + "    /    " + name;
         next.Text = action;
-        back.Text = (n == 1 || n == 3) ? "Back" : n == 2 ? "Stop" : "Close";
+        back.Text = (n == 1 || n == 3) ? "Back" : n == 2 ? "Stop" : "← Standard";
         back.Enabled = true;
         next.Enabled = true;
         Invalidate();
@@ -214,8 +226,8 @@ class Wizard : Form
     Label detectedHint;
     void LocationPage()
     {
-        StartPage(0, "SETUP", "Install G.A.M.M.A.", "Install G.A.M.M.A.   →");
-        LabelAt(body, "Choose one folder for the game, mods and download cache. You can resume an interrupted setup.", 1, 48, 690, 40, 11, Muted);
+        StartPage(0, "ADVANCED", "Advanced independent installation", "Install G.A.M.M.A.   →");
+        LabelAt(body, "Choose a drive or folder. Setup creates STALKER with Anomaly, GAMMA and its cache.", 1, 48, 690, 40, 11, Muted);
 
         var box = Put(body, new Panel { BackColor = Card }, 2, 98, 555, 48);
         Put(box, path, 14, 12, 526, 26);
@@ -226,8 +238,8 @@ class Wizard : Form
                     path.Text = LiveSupport.ChooseRoot(dialog.SelectedPath);
         });
 
-        preview = LabelAt(body, "", 3, 158, 688, 52, 10, Mint);
-        detectedHint = LabelAt(body, "", 3, 210, 688, 28, 9, Muted);
+        preview = LabelAt(body, "", 3, 153, 688, 64, 10, Mint);
+        detectedHint = LabelAt(body, "", 3, 217, 688, 28, 9, Muted);
         UpdatePath();
 
         // Single clean toggle button for everything advanced!
@@ -243,7 +255,7 @@ class Wizard : Form
         {
             ButtonAt(body, "Play G.A.M.M.A.", 152, 246, 180, 36, () =>
             {
-                Mo2Launcher.LaunchPortable(Install.Validate(path.Text));
+                Mo2Launcher.LaunchPortable(Install.ResolveLocation(path.Text));
             }, true);
         }
 
@@ -255,14 +267,9 @@ class Wizard : Form
                 using (var dialog = new OpenFileDialog { Filter = "Anomaly archive|*.7z" })
                     if (dialog.ShowDialog(this) == DialogResult.OK) { archive = dialog.FileName; LocationPage(); }
             });
-            ButtonAt(adv, "Cache…", 126, 12, 86, 36, () =>
+            ButtonAt(adv, "Open cache", 126, 12, 198, 36, () =>
             {
-                using (var dialog = new FolderBrowserDialog { Description = "Optional separate download cache folder" })
-                    if (dialog.ShowDialog(this) == DialogResult.OK) { customCacheDir = dialog.SelectedPath; UpdatePath(); }
-            });
-            ButtonAt(adv, "Open cache", 218, 12, 106, 36, () =>
-            {
-                string folder=ActiveCacheDir(Install.Validate(path.Text));
+                string folder=ActiveCacheDir(Install.ResolveLocation(path.Text));
                 if(Directory.Exists(folder)) Process.Start(new ProcessStartInfo(folder){UseShellExecute=true});
                 else Info("The cache is created when setup starts. It stores downloaded files for retries.");
             });
@@ -280,7 +287,7 @@ class Wizard : Form
 
     string TryValidatePath()
     {
-        try { return Install.Validate(path.Text); }
+        try { return Install.ResolveLocation(path.Text); }
         catch { return null; }
     }
 
@@ -289,21 +296,26 @@ class Wizard : Form
         if (preview == null) return;
         try
         {
-            var dir = Install.Validate(path.Text);
+            var dir = Install.ResolveLocation(path.Text);
             var disk = new DriveInfo(Path.GetPathRoot(dir));
             string free = StoragePreflight.FormatBytes(disk.AvailableFreeSpace);
             preview.ForeColor = disk.AvailableFreeSpace >= 120L * 1024 * 1024 * 1024 ? Mint : Gold;
             bool resume=LiveSupport.InProgress(dir);
             bool complete=LiveSupport.Complete(dir);
             next.Text=complete ? "Open MO2" : resume ? "Resume setup   →" : "Install G.A.M.M.A.   →";
-            preview.Text = (resume ? "Resume here" : "Game folders") + "   •   Anomaly  +  GAMMA   •   " + free + " free" +
-                "\r\nCache   " + ActiveCacheDir(dir) + "   •   Keeps downloads for retries";
+            preview.Text = "Install root: " + dir + "   •   " + free + " free" +
+                "\r\nAnomaly  +  GAMMA  +  .gamma-cache\r\nCache: " + ActiveCacheDir(dir);
+            next.Enabled=true;
+            try { StandardSetup.RequireIndependentRoot(dir); }
+            catch(Exception ex) { preview.ForeColor=Gold;preview.Text="Install root: "+dir+"\r\n"+ex.Message;next.Enabled=false; }
             if (detectedHint != null)
             {
                 string foundAnomaly = LiveInstaller.TryFindLocalAnomaly(dir, ActiveCacheDir(dir), archive);
                 bool has7z = new SevenZip(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "7zr.exe")).HasFullExtractor;
                 var notes = new List<string>();
                 if (resume) notes.Add("Existing files detected. Keep this location to resume.");
+                if(!String.Equals(Path.GetFileName(dir),LiveSupport.ParentFolder,StringComparison.OrdinalIgnoreCase))
+                    notes.Add("Existing legacy root (not renamed).");
                 else if (foundAnomaly != null) notes.Add("✓ Found " + Path.GetFileName(foundAnomaly) + " (will reuse it)");
                 if (!has7z) notes.Add("RAR files may need 7-Zip.");
                 detectedHint.ForeColor = foundAnomaly != null ? Mint : Muted;
@@ -314,6 +326,7 @@ class Wizard : Form
         {
             preview.ForeColor = Gold;
             preview.Text = e.Message;
+            next.Enabled=false;
             if (detectedHint != null) detectedHint.Text = "";
         }
     }
@@ -327,7 +340,7 @@ class Wizard : Form
         ButtonAt(body, "Preview / Repair", 2, 92, 220, 40, () => PreviewAndRepair());
         ButtonAt(body, "Shader cache cleanup", 236, 92, 220, 40, () =>
         {
-            string dir = Install.Validate(path.Text);
+            string dir = Install.ResolveLocation(path.Text);
             var previewInfo = RepairService.PreviewShaderCacheCleanup(dir);
             if (previewInfo.Paths.Count == 0) { Info("No shader cache files found."); return; }
             if (MessageBox.Show(this, "Remove " + previewInfo.Paths.Count + " shader cache files (" + StoragePreflight.FormatBytes(previewInfo.TotalBytes) + ")?",
@@ -336,7 +349,7 @@ class Wizard : Form
         });
         ButtonAt(body, "ReShade cleanup", 470, 92, 220, 40, () =>
         {
-            string dir = Install.Validate(path.Text);
+            string dir = Install.ResolveLocation(path.Text);
             var previewInfo = RepairService.PreviewReShadeCleanup(dir);
             if (previewInfo.Paths.Count == 0) { Info("No known obsolete ReShade files found in Anomaly/bin."); return; }
             if (MessageBox.Show(this, "Remove " + previewInfo.Paths.Count + " standard ReShade file(s)? Custom presets stay untouched.",
@@ -346,14 +359,14 @@ class Wizard : Form
 
         ButtonAt(body, "Backup settings", 2, 144, 220, 40, () =>
         {
-            string dir = Install.Validate(path.Text);
+            string dir = Install.ResolveLocation(path.Text);
             string backupDir = Path.Combine(ActiveCacheDir(dir), "backups");
             var saved = McmBackup.BackupUserState(dir, backupDir, CancellationToken.None);
             Info(saved.Count == 0 ? "No user settings files found to back up." : "Backed up " + saved.Count + " file(s) to:\r\n" + backupDir);
         });
         ButtonAt(body, "Restore backup", 236, 144, 220, 40, () =>
         {
-            string dir = Install.Validate(path.Text);
+            string dir = Install.ResolveLocation(path.Text);
             string backupRoot = Path.Combine(ActiveCacheDir(dir), "backups");
             if (!Directory.Exists(backupRoot)) { Info("No backups found yet."); return; }
             var stamps = Directory.GetDirectories(backupRoot, "settings-*").OrderByDescending(d => d).ToArray();
@@ -364,7 +377,7 @@ class Wizard : Form
         });
         ButtonAt(body, "Prune unused cache", 470, 144, 220, 40, () =>
         {
-            string dir = Install.Validate(path.Text);
+            string dir = Install.ResolveLocation(path.Text);
             string cdir = ActiveCacheDir(dir);
             if (!Directory.Exists(cdir)) { Info("No cache folder found."); return; }
             var cache = new Cache(cdir, null);
@@ -377,7 +390,7 @@ class Wizard : Form
 
         ButtonAt(body, "Import offline bundle", 2, 196, 220, 40, () =>
         {
-            string dir = Install.Validate(path.Text);
+            string dir = Install.ResolveLocation(path.Text);
             using (var dialog = new FolderBrowserDialog { Description = "Select offline bundle folder (contains bundle.json)" })
             {
                 if (dialog.ShowDialog(this) != DialogResult.OK) return;
@@ -412,7 +425,7 @@ class Wizard : Form
 
     void PreviewAndRepair()
     {
-        string dir = Install.Validate(path.Text);
+        string dir = Install.ResolveLocation(path.Text);
         if (!File.Exists(Path.Combine(dir, "install.json")))
         {
             bool hasAnomaly = File.Exists(Path.Combine(dir, "Anomaly", "bin", "AnomalyDX11.exe"));
@@ -449,9 +462,9 @@ class Wizard : Form
     {
         if (page == 1 && next.Text=="Try again") return RunLiveInstall();
         if (page == 1 || page == 3) { LocationPage(); return Task.CompletedTask; }
-        if(LiveSupport.Complete(Install.Validate(path.Text)))
+        if(LiveSupport.Complete(Install.ResolveLocation(path.Text)))
         {
-            Mo2Launcher.LaunchPortable(Install.Validate(path.Text));
+            Mo2Launcher.LaunchPortable(Install.ResolveLocation(path.Text));
             return Task.CompletedTask;
         }
         return RunLiveInstall();
@@ -460,7 +473,8 @@ class Wizard : Form
     async Task RunLiveInstall()
     {
         if (stop != null) return;
-        root = Install.Validate(path.Text);
+        root = Install.ResolveLocation(path.Text);
+        path.Text=root;
         StandardSetup.RequireIndependentRoot(root);
         string cacheDir = Install.Validate(ActiveCacheDir(root));
         StartPage(2, "INSTALLING", "Setting up G.A.M.M.A.", "Working…");
@@ -593,7 +607,8 @@ class Wizard : Form
     async Task RunReview(bool verify)
     {
         if (stop != null) return;
-        root = Install.Validate(path.Text);
+        root = Install.ResolveLocation(path.Text);
+        path.Text=root;
         StandardSetup.RequireIndependentRoot(root);
         string cacheDir = Install.Validate(ActiveCacheDir(root));
         StartPage(2, "CHECK", verify ? "Checking installed files" : "Checking sources", "Working…");

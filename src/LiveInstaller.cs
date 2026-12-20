@@ -87,12 +87,17 @@ sealed class LiveInstaller
     {
         var candidates = new List<string>();
         if (!String.IsNullOrEmpty(explicitPath)) candidates.Add(explicitPath);
-        if (!String.IsNullOrEmpty(installRoot)) candidates.Add(Path.Combine(installRoot, Catalog.BaseName));
+        if (!String.IsNullOrEmpty(installRoot)) candidates.Add(Path.Combine(installRoot,Catalog.BaseName));
         if (!String.IsNullOrEmpty(cacheDir))
         {
             candidates.Add(Path.Combine(cacheDir, "downloads", Catalog.BaseName));
             candidates.Add(Path.Combine(cacheDir, Catalog.BaseName));
             candidates.Add(Path.Combine(cacheDir, Catalog.BaseHash));
+        }
+        if(!String.IsNullOrEmpty(installRoot) && String.Equals(Path.GetFileName(installRoot),LiveSupport.ParentFolder,StringComparison.OrdinalIgnoreCase))
+        {
+            string parent=Path.GetDirectoryName(installRoot);
+            if(!String.IsNullOrEmpty(parent)) candidates.Add(Path.Combine(parent,Catalog.BaseName));
         }
         string downloads = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads");
         if (Directory.Exists(downloads))
@@ -417,7 +422,7 @@ sealed class LiveInstaller
                         Reason = failure ?? "Anomaly archive checksum did not match.",
                         Deferred = provider.Paused
                     });
-                    outcome.Summary = "Download Anomaly 1.5.3 in your browser, save it to your Downloads folder, then click Install again.";
+                    outcome.Summary = "Download Anomaly 1.5.3 in your browser, save it to "+dlDir+", then resume setup.";
                     return outcome;
                 }
             }

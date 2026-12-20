@@ -24,7 +24,7 @@ static class StandardSetup
     static void Save(string root,string value) => Guard.AtomicWriteAllText(StatePath(root),value);
     internal static void RequireStandardRoot(string root)
     {
-        foreach(var dir in new[]{Path.Combine(root,"Anomaly"),Path.Combine(root,"GAMMA"),Path.Combine(root,".gamma-standard-cache"),Path.Combine(root,"GAMMA",".Grok's Modpack Installer")})
+        foreach(var dir in new[]{Path.Combine(root,"Anomaly"),Path.Combine(root,"GAMMA"),LiveSupport.LegacyStandardCache(root),LiveSupport.CacheDir(root),LiveSupport.DownloadsDir(root),Path.Combine(LiveSupport.CacheDir(root),"backups"),Path.Combine(root,"GAMMA",".Grok's Modpack Installer")})
             if(Directory.Exists(dir)) Guard.Plain(dir);
         Guard.Require(!File.Exists(Path.Combine(root,"advanced-setup.state")) && !File.Exists(Path.Combine(root,"install-live.json")) && !File.Exists(Path.Combine(root,"install.json"))
             && !File.Exists(Path.Combine(root,".gamma-cache","live-resume.json"))
@@ -47,6 +47,7 @@ static class StandardSetup
     {
         RequireStandardRoot(root);
         if(State(root)=="") Save(root,File.Exists(Launcher(root))?"legacy":"archives");
+        Directory.CreateDirectory(LiveSupport.DownloadsDir(root));
     }
 
     static string Mo2(string root) => Path.Combine(root,"GAMMA","ModOrganizer.exe");
@@ -116,7 +117,7 @@ static class StandardSetup
         {
             Guard.Plain(ini);
             old=File.ReadAllText(ini);
-            string backups=Directory.CreateDirectory(Path.Combine(root,".gamma-standard-cache","backups")).FullName;
+            string backups=Directory.CreateDirectory(Path.Combine(LiveSupport.CacheDir(root),"backups")).FullName;
             File.Copy(ini,Path.Combine(backups,"ModOrganizer-"+Guid.NewGuid().ToString("N")+".ini"));
         }
         Guard.AtomicWriteAllText(ini,BindGamePath(old,Game(root)));

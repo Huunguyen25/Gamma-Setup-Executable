@@ -12,12 +12,32 @@ static class StandardTests
     }
     public static void Run(string parent)
     {
+        string fresh=Path.Combine(parent,"new-install");
+        string resolved=Path.Combine(fresh,"STALKER");
+        Check(LiveSupport.ChooseRoot(fresh)==resolved && !Directory.Exists(fresh),"new selected parent resolves to STALKER without writing during preview");
+        Check(LiveSupport.ChooseRoot(resolved)==resolved && LiveSupport.ChooseRoot(resolved+Path.DirectorySeparatorChar)==resolved,"STALKER suffix is idempotent, including trailing separator");
+        string volume=Path.GetPathRoot(parent);
+        Check(LiveSupport.ChooseRoot(volume)==Path.Combine(volume,"STALKER"),"drive root automatically receives STALKER child");
+        Check(LiveSupport.DownloadsDir(resolved)==Path.Combine(resolved,".gamma-cache","downloads"),"shared cache layout for both modes");
+        string unrelated=Directory.CreateDirectory(Path.Combine(parent,"unrelated")).FullName;
+        Directory.CreateDirectory(Path.Combine(unrelated,"Anomaly"));
+        Check(LiveSupport.ChooseRoot(unrelated)==Path.Combine(unrelated,"STALKER"),"unrelated folder name does not bypass STALKER");
         string root=Directory.CreateDirectory(Path.Combine(parent,"standard-mode")).FullName;
         var packages=Standard.Package.All();
         Check(packages.Length==2 && packages[1].FileName=="GAMMA RC3.7z","standard installer retains original archive identities");
         Check(packages[1].Accepts("2ceda1782b0b7737747c16974f1fe014bc1915caf1b08a1cba71e7950485192d") &&
             !packages[1].Accepts(new string('0',64)),"RC3 alternate published checksum retained");
         StandardSetup.MarkStandardRoot(root);
+        Check(Directory.Exists(LiveSupport.DownloadsDir(root)),"Standard creates shared cache even for local packages");
+        Check(LiveSupport.ChooseRoot(root)==root && LiveSupport.ChooseRoot(LiveSupport.CacheDir(root))==root && LiveSupport.ChooseRoot(LiveSupport.DownloadsDir(root))==root,"interrupted legacy install and cache selection resume in place");
+        string legacy=Directory.CreateDirectory(Path.Combine(parent,"old-standard")).FullName;
+        string oldCache=Directory.CreateDirectory(LiveSupport.LegacyStandardCache(legacy)).FullName;
+        string oldArchive=Path.Combine(oldCache,"GAMMA RC3.7z");
+        File.WriteAllText(oldArchive,"original archive");
+        Check(packages[1].Detect(legacy)==oldArchive && LiveSupport.ChooseRoot(legacy)==legacy,"legacy Standard cache remains reusable");
+        string newArchive=Path.Combine(Directory.CreateDirectory(LiveSupport.DownloadsDir(legacy)).FullName,packages[1].FileName);
+        File.WriteAllText(newArchive,"new archive");
+        Check(packages[1].Detect(legacy)==newArchive && File.Exists(oldArchive),"new shared cache takes priority without removing legacy archive");
         Reject(()=>StandardSetup.RequireIndependentRoot(root),"Standard root protected from Advanced install");
         string other=Directory.CreateDirectory(Path.Combine(parent,"advanced-mode")).FullName;
         File.WriteAllText(Path.Combine(other,"install-live.json"),"{}");

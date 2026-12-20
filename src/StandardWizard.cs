@@ -77,23 +77,36 @@ class Package
             return Selected;
         if (ForceDownload)
             return null;
-        string cache=Path.Combine(root,".gamma-standard-cache");
-        string pointer=Path.Combine(cache,Folder+"-archive.txt");
-        if(File.Exists(pointer))
+        string current=LiveSupport.DownloadsDir(root);
+        string legacy=LiveSupport.LegacyStandardCache(root);
+        foreach(var cache in new[]{current,legacy})
         {
-            try
+            string pointer=Path.Combine(cache,Folder+"-archive.txt");
+            if(File.Exists(pointer))
             {
-                Guard.Plain(pointer);
-                string saved=Guard.Child(cache,File.ReadAllText(pointer).Trim());
-                if(File.Exists(saved)){Guard.Plain(saved);return saved;}
+                try
+                {
+                    Guard.Plain(cache);
+                    Guard.Plain(pointer);
+                    string saved=Guard.Child(cache,File.ReadAllText(pointer).Trim());
+                    if(File.Exists(saved)){Guard.Plain(saved);return saved;}
+                }
+                catch(Exception ex) when(ex is IOException || ex is UnauthorizedAccessException || ex is InvalidDataException) {}
             }
-            catch(Exception ex) when(ex is IOException || ex is UnauthorizedAccessException || ex is InvalidDataException) {}
+            string canonical=Path.Combine(cache,FileName);
+            if(File.Exists(canonical)) return canonical;
         }
-        foreach (var dir in new[] { Path.Combine(root,".gamma-standard-cache"), root, Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads") })
+        // Existing archives outside the new cache remain valid inputs; never move or delete them.
+        var candidates=new List<string>{root,Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),"Downloads")};
+        if(String.Equals(Path.GetFileName(root),LiveSupport.ParentFolder,StringComparison.OrdinalIgnoreCase))
         {
-            var candidate = Path.Combine(dir, FileName);
-            if (File.Exists(candidate))
-                return candidate;
+            string parent=Path.GetDirectoryName(root);
+            if(!String.IsNullOrEmpty(parent)) candidates.Add(parent);
+        }
+        foreach(var dir in candidates)
+        {
+            string candidate=Path.Combine(dir,FileName);
+            if(File.Exists(candidate)) return candidate;
         }
         return null;
     }
@@ -303,7 +316,7 @@ class MirrorWindow : Form
         Controls.Add(browser);
         Controls.Add(note);
         note.Text = "Looking for " + p.FileName + " …  If needed, use the site’s Download button. Close this window to switch mirrors.";
-        Target = Path.Combine(Directory.CreateDirectory(Path.Combine(root,".gamma-standard-cache")).FullName, ".gamma-" + Guid.NewGuid().ToString("N") + ".7z");
+        Target = Path.Combine(Directory.CreateDirectory(LiveSupport.DownloadsDir(root)).FullName, ".gamma-" + Guid.NewGuid().ToString("N") + ".7z");
         FormClosing += (o, e) => { if (!complete && active != null && active.State == CoreWebView2DownloadState.InProgress) active.Cancel(); };
         Shown += async (o, e) =>
         {
@@ -405,7 +418,7 @@ class Wizard : Form
     readonly Package[] packs = Package.All();
     readonly Sources sources = new Sources();
     readonly Panel body = new Panel { Location = new Point(38, 122), Size = new Size(694, 355) };
-    readonly TextBox path = new TextBox { Text = @"C:\Games", BackColor = Card, ForeColor = Color.White, BorderStyle = BorderStyle.None, Font = new Font("Segoe UI", 12) };
+    readonly TextBox path = new TextBox { Text = Path.Combine(@"C:\Games",LiveSupport.ParentFolder), BackColor = Card, ForeColor = Color.White, BorderStyle = BorderStyle.None, Font = new Font("Segoe UI", 12) };
     readonly CheckBox cleanup = new CheckBox { Checked = false, Text = "Remove archives downloaded by this installer after successful extraction", ForeColor = Color.White };
     readonly string[] hosts = { "MediaFire", "Gofile", "MEGA" };
     readonly Button back, next;
@@ -440,6 +453,7 @@ class Wizard : Form
         next = ButtonAt(this, "Continue", 512, 496, 220, 46, async () => { try { await Advance(); } catch (Exception ex) { Info(ex.Message); } }, true);
 
         path.TextChanged += (o, e) => { foreach(var p in packs) { p.Selected=null;p.ForceDownload=false; } UpdatePath(); };
+        path.Validated += (o,e) => { try { path.Text=global::Install.ResolveLocation(path.Text); } catch { } };
         FormClosing += (o, e) => { if (stop != null) { e.Cancel = true; stop.Cancel(); } };
         if (refreshOnShow)
             Shown += async (o, e) => { loading = sources.Refresh(); await loading; if (!IsDisposed) footer.Text = sources.Status; };
@@ -514,20 +528,24 @@ class Wizard : Form
     void LocationPage()
     {
         StartPage(0, "STANDARD", "Standard installation", "Check files   →");
-        LabelAt(body, "Recommended: Anomaly + GAMMA RC3, then automate the official launcher.", 1, 52, 690, 46, 11, Muted);
+        LabelAt(body, "Recommended: Anomaly + GAMMA RC3. Setup creates STALKER inside the selected location.", 1, 52, 690, 46, 11, Muted);
         var box = Put(body, new Panel { BackColor = Card }, 2, 102, 555, 48);
         Put(box, path, 14, 12, 526, 26);
         ButtonAt(body, "Browse…", 568, 102, 124, 48, () =>
         {
-            using (var dialog = new FolderBrowserDialog { Description = "Choose a parent folder for Anomaly and GAMMA", SelectedPath = path.Text })
+            using (var dialog = new FolderBrowserDialog { Description = "Choose a drive or parent folder for STALKER", SelectedPath = path.Text })
                 if (dialog.ShowDialog(this) == DialogResult.OK)
-                    path.Text = dialog.SelectedPath;
+                    path.Text = LiveSupport.ChooseRoot(dialog.SelectedPath);
         });
-        preview = LabelAt(body, "", 3, 163, 688, 85, 10, Mint);
+        preview = LabelAt(body, "", 3, 155, 688, 82, 10, Mint);
         UpdatePath();
         Put(body, cleanup, 4, 239, 687, 32);
         ButtonAt(body,"Advanced independent installation…",3,280,330,40,()=>{
-            using(var advanced=new global::Wizard()) advanced.ShowDialog(this);
+            using(var advanced=new global::Wizard(path.Text))
+            {
+                advanced.ShowDialog(this);
+                if(!String.IsNullOrEmpty(advanced.SelectedLocation)) path.Text=advanced.SelectedLocation;
+            }
             UpdatePath();
         });
         LabelAt(body,"Individual mod downloading, recovery and maintenance.",345,281,342,42,9,Muted);
@@ -537,12 +555,15 @@ class Wizard : Form
     {
         try
         {
-            string r = Install.Validate(path.Text);
-            StandardSetup.RequireStandardRoot(r);
+            string r = global::Install.ResolveLocation(path.Text);
             preview.ForeColor = Mint;
-            preview.Text = Path.Combine(r, "Anomaly") + "\n" + Path.Combine(r, "GAMMA") + "\n" + (new DriveInfo(Path.GetPathRoot(r)).AvailableFreeSpace / 1e9).ToString("0") + " GB free";
+            string free=(new DriveInfo(Path.GetPathRoot(r)).AvailableFreeSpace / 1e9).ToString("0")+" GB free";
+            bool legacy=!String.Equals(Path.GetFileName(r),LiveSupport.ParentFolder,StringComparison.OrdinalIgnoreCase);
+            preview.Text="Install root: "+r+"   •   "+free+"\r\nAnomaly  +  GAMMA  +  .gamma-cache\r\nDownloads: "+LiveSupport.DownloadsDir(r)+(legacy?"\r\nExisting installation — original location retained.":"");
+            try { StandardSetup.RequireStandardRoot(r); next.Enabled=true; }
+            catch(Exception ex) { preview.ForeColor=Gold; preview.Text="Install root: "+r+"\r\n"+ex.Message; next.Enabled=false; }
         }
-        catch (Exception e) { preview.ForeColor = Gold; preview.Text = e.Message; }
+        catch (Exception e) { preview.ForeColor = Gold; preview.Text = e.Message; next.Enabled=false; }
     }
     void Choose(int i)
     {
@@ -605,7 +626,7 @@ class Wizard : Form
         ButtonAt(body, "Rescan", 320, 273, 101, 35, () => { foreach (var p in packs) p.ForceDownload = false; FilesPage(); });
         ButtonAt(body, "Guide ↗", 432, 273, 110, 35, () => Open(Sources.Wiki));
         ButtonAt(body, "Refresh links", 553, 273, 138, 35, async () => { if (loading != null && !loading.IsCompleted) return; footer.Text = "Refreshing links…"; loading = sources.Refresh(); await loading; if (!IsDisposed) footer.Text = sources.Status; });
-        LabelAt(body, "For manual downloads, save to Downloads and rescan or select the archive.", 2, 321, 690, 30, 9, Muted);
+        LabelAt(body, "For manual downloads, save to the STALKER cache shown on the location screen or select an existing archive.", 2, 321, 690, 30, 9, Muted);
         if (packs.All(p => p.Existing))
             next.Text = "Continue   →";
     }
@@ -618,8 +639,9 @@ class Wizard : Form
         if (index > 1)
         {
             Open(sources.Links[index]);
-            Info("Download GAMMA RC3 from " + hosts[index - 1] + " in your browser. Once it finishes, select the .7z file. You can also return to Review and rescan Downloads.");
-            using (var pick = new OpenFileDialog { Filter = "7-Zip archives|*.7z", CheckFileExists = true })
+            string destination=Directory.CreateDirectory(LiveSupport.DownloadsDir(root)).FullName;
+            Info("Download GAMMA RC3 from " + hosts[index - 1] + " in your browser. Save the archive to:\r\n"+destination+"\r\nThen select the completed .7z file.");
+            using (var pick = new OpenFileDialog { InitialDirectory=destination,Filter = "7-Zip archives|*.7z", CheckFileExists = true })
             {
                 if (pick.ShowDialog(this) != DialogResult.OK)
                     throw new OperationCanceledException();
@@ -640,7 +662,7 @@ class Wizard : Form
                     catch { }
                 throw new OperationCanceledException();
             }
-            string cache=Path.Combine(root,".gamma-standard-cache");
+            string cache=LiveSupport.DownloadsDir(root);
             string saved=Path.Combine(cache,p.FileName);
             if(File.Exists(saved)) saved=Path.Combine(cache,Guid.NewGuid().ToString("N")+"-"+p.FileName);
             File.Move(window.Target,saved);
@@ -673,7 +695,8 @@ class Wizard : Form
             return;
         if (page == 0)
         {
-            root = Install.Validate(path.Text);
+            root = global::Install.ResolveLocation(path.Text);
+            path.Text=root;
             StandardSetup.RequireStandardRoot(root);
             Install.CheckDrive(root);
             foreach (var p in packs)

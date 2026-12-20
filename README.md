@@ -2,15 +2,29 @@
 
 Experimental Windows x64 build. **Standard is the default:** it restores the original main-branch Anomaly 1.5.3 / GAMMA RC3 download and SHA-256 verification workflow, including MediaFire, Gofile and MEGA choices and local archive selection. RC3 is a bootstrap archive, not a fully installed modpack. The official GAMMA launcher performs the remaining mod installation and may still require network access or user interaction. No game content is bundled.
 
-**Standard workflow:** choose a fresh folder, review the archives, and start setup. Archives are kept by default in the install root's `.gamma-standard-cache`. Standard starts Anomaly DX11 directly when user.ltx is missing, waits for a responsive window and settings generation, requests a normal close, and verifies the settings file. It binds the portable MO2 game path while preserving unrelated INI sections, then attempts the official launcher’s First Install Initialization and Install / Update GAMMA using exact accessible controls. It may select a recognized MO2 folder picker and closes MO2 only after recognizing its main window and validating the selected game path. Existing RC3 installations without a Standard checkpoint are not automatically reinitialized. If controls, game startup, permissions, or official completion cannot be verified, the wizard pauses with manual official-launcher/confirmation options instead of marking installation complete. Manual confirmation also checks the profile and enabled mod folders. Stop cancels monitoring without killing the official launcher. Setup does not bypass host restrictions.
+**Standard workflow:** choose a fresh folder, review the archives, and start setup. Archives are kept by default in the install root's `.gamma-cache/downloads`. Standard starts Anomaly DX11 directly when user.ltx is missing, waits for a responsive window and settings generation, requests a normal close, and verifies the settings file. It binds the portable MO2 game path while preserving unrelated INI sections, then attempts the official launcher’s First Install Initialization and Install / Update GAMMA using exact accessible controls. It may select a recognized MO2 folder picker and closes MO2 only after recognizing its main window and validating the selected game path. Existing RC3 installations without a Standard checkpoint are not automatically reinitialized. If controls, game startup, permissions, or official completion cannot be verified, the wizard pauses with manual official-launcher/confirmation options instead of marking installation complete. Manual confirmation also checks the profile and enabled mod folders. Stop cancels monitoring without killing the official launcher. Setup does not bypass host restrictions.
 
 **Advanced independent installation** opens the existing independent wizard from the Standard main screen. It downloads individual archives and retains all its existing resume/checksum/mirror recovery behavior. Use different folders for Standard and Advanced; mode markers and existing-layout checks prevent mixing. Existing Advanced downloads and installed mods are preserved. Full Windows UI interaction and live official launcher completion remain unverified.
+
+## Install location (both modes)
+
+Choose a drive or parent folder; setup appends `STALKER` automatically in both the path preview and the actual installation. For example, selecting `D:\Games` installs to `D:\Games\STALKER`; selecting `D:\` installs to `D:\STALKER`. Selecting the STALKER folder itself does not append it twice. Both modes use this same structure:
+
+```text
+STALKER/
+  Anomaly/
+  GAMMA/
+  .gamma-cache/
+    downloads/
+```
+
+Use the **← Standard** button on the Advanced setup screen to return to Standard, with the selected location carried across. The two installation modes cannot mix in the same root. If you have an installation or interrupted setup from an older build at a different root, select that actual folder to resume in place; setup will not rename or relocate it. Existing Standard archives in `.gamma-standard-cache` will still be detected and verified, while new downloads use `.gamma-cache/downloads`. Existing local archives are read in place. External mirror downloads in a regular browser should be saved to the displayed cache path; browser-controlled download destinations cannot be enforced. The separate Advanced cache selector has been removed so new downloads stay within the install parent.
 
 ## Advanced: install or resume
 
 1. Extract GammaSetup.exe from the GammaSetup-Windows-x64 workflow artifact. Run it as a normal user on Windows with .NET Framework 4.8. Check [game prerequisites](https://github.com/Grokitach/Stalker_GAMMA/wiki/Installing-GAMMA) first.
 2. Choose a short path on an internal drive. Allow approximately 150 GB for a fresh installation, with extra room for extraction. Browse adds STALKER to a fresh parent. The text field shows the exact destination. New installs default to C:\Games\STALKER.
-3. For an interrupted setup select the **original folder containing Anomaly and GAMMA**, for example C:\Games. Keep the original cache selected. Choose Resume setup. Do not move or delete the three folders or run two installers against the same location.
+3. For an interrupted setup select the **original folder containing Anomaly and GAMMA**, for example C:\Games. Choose Resume setup. The default cache remains under the original root; if an older build used a separate external cache, its files are left untouched and can be selected/imported manually. Do not move or delete the three folders or run two installers against the same location.
 4. If a host requires a browser, choose the affected item, click Open source, download the archive, then Choose archive and Try again. Select all needed items before retrying. Selected paths are held for this session. The cache downloads folder also accepts files under their requested names. ZIP and 7z work out of the box. RAR and multipart archives need a full [7-Zip](https://7-zip.org/) installation.
 5. Once setup finishes, open MO2 and run Anomaly (DX11). Check your MO2 profile before starting a game. Back up existing saves, settings and custom mods before trying experimental builds.
 

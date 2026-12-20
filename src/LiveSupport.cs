@@ -9,17 +9,44 @@ using System.Web.Script.Serialization;
 
 static class LiveSupport
 {
+    public const string ParentFolder = "STALKER";
+    public static string CacheDir(string root) => Path.Combine(root,".gamma-cache");
+    public static string DownloadsDir(string root) => Path.Combine(CacheDir(root),"downloads");
+    public static string LegacyStandardCache(string root) => Path.Combine(root,".gamma-standard-cache");
+
+    // Existing installs predate the STALKER convention. Keep their exact root when selected,
+    // rather than orphaning the cache or nesting another install inside the original one.
+    public static bool ExistingRoot(string dir)
+    {
+        return File.Exists(Path.Combine(dir,"install-live.json")) ||
+            File.Exists(Path.Combine(dir,"install.json")) ||
+            File.Exists(Path.Combine(dir,"standard-setup.state")) ||
+            File.Exists(Path.Combine(dir,"advanced-setup.state")) ||
+            File.Exists(Path.Combine(dir,"Anomaly","bin","AnomalyDX11.exe")) ||
+            File.Exists(Path.Combine(dir,"Anomaly","AnomalyLauncher.exe")) ||
+            File.Exists(Path.Combine(dir,"GAMMA","ModOrganizer.exe")) ||
+            File.Exists(Path.Combine(dir,"GAMMA",".Grok's Modpack Installer","G.A.M.M.A. Launcher.exe")) ||
+            Directory.Exists(DownloadsDir(dir)) ||
+            Directory.Exists(LegacyStandardCache(dir));
+    }
+
     public static string ChooseRoot(string selected)
     {
         string full=Path.GetFullPath(selected);
-        if(full==Path.GetPathRoot(full)) return Path.Combine(full,"STALKER");
-        string dir = full.TrimEnd(Path.DirectorySeparatorChar);
-        if (String.Equals(Path.GetFileName(dir), "STALKER", StringComparison.OrdinalIgnoreCase) ||
-            Directory.Exists(Path.Combine(dir, ".gamma-cache")) ||
-            Directory.Exists(Path.Combine(dir, "Anomaly")) || Directory.Exists(Path.Combine(dir, "GAMMA")) ||
-            File.Exists(Path.Combine(dir, "install-live.json")) || File.Exists(Path.Combine(dir, "install.json")))
+        string volume=Path.GetPathRoot(full);
+        string dir=full.TrimEnd(Path.DirectorySeparatorChar,Path.AltDirectorySeparatorChar);
+        if(String.Equals(dir,volume.TrimEnd(Path.DirectorySeparatorChar,Path.AltDirectorySeparatorChar),StringComparison.OrdinalIgnoreCase))
+            return Path.Combine(volume,ParentFolder);
+        if(String.Equals(Path.GetFileName(dir),ParentFolder,StringComparison.OrdinalIgnoreCase) || ExistingRoot(dir))
             return dir;
-        return Path.Combine(dir, "STALKER");
+
+        // Selecting an existing game/cache child should return the owning installation,
+        // not create STALKER inside its game or mod folder.
+        string child=dir;
+        for(string parent=Path.GetDirectoryName(child);!String.IsNullOrEmpty(parent);child=parent,parent=Path.GetDirectoryName(child))
+            if(new[]{"Anomaly","GAMMA",".gamma-cache",".gamma-standard-cache"}.Contains(Path.GetFileName(child),StringComparer.OrdinalIgnoreCase) && ExistingRoot(parent))
+                return parent;
+        return Path.Combine(dir,ParentFolder);
     }
 
     public static bool InProgress(string root)
