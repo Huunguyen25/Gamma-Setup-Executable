@@ -95,6 +95,24 @@ static class ArchiveTests
         // 7. Budget exceeded rejected.
         Reject(() => extractor.Extract(validZip, validSha, Path.Combine(dir, "out-budget"), 3, none), "ZIP size budget");
 
+        // Highly compressible legitimate assets must fit the expanded budget, not a ratio threshold.
+        string denseZip = Path.Combine(dir, "dense.zip");
+        string denseName = "gamedata/textures/wpn/wpn_addon_crosshair_docter_dynamic.dds";
+        string denseData = new string('\0', 2 * 1024 * 1024);
+        string denseSha = MakeZip(denseZip, Tuple.Create(denseName, denseData, 0),
+            Tuple.Create("gamedata/another.dds", denseData, 0));
+        using (var fs = File.OpenRead(denseZip))
+        using (var zip = new ZipArchive(fs, ZipArchiveMode.Read))
+            Assert(zip.Entries[0].Length > 1048576 && zip.Entries[0].CompressedLength > 0 &&
+                zip.Entries[0].Length / zip.Entries[0].CompressedLength > 250, "fixture exceeds old ZIP ratio threshold");
+        string denseOut = Path.Combine(dir, "out-dense");
+        extractor.Extract(denseZip, denseSha, denseOut, 4L * 1024 * 1024, none);
+        Assert(File.ReadAllText(Guard.Child(denseOut, denseName)) == denseData, "high-ratio ZIP texture extracted intact");
+        string denseRejected = Path.Combine(dir, "out-dense-budget");
+        Reject(() => extractor.Extract(denseZip, denseSha, denseRejected, 3L * 1024 * 1024, none),
+            "high-ratio ZIP cumulative expanded budget");
+        Assert(!Directory.Exists(denseRejected), "over-budget ZIP produces no output");
+
         // 8. Wrong SHA-256 rejected.
         Reject(() => extractor.Extract(validZip, new string('f', 64), Path.Combine(dir, "out-sha"), 100000, none), "ZIP bad SHA-256");
 

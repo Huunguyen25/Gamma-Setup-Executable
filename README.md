@@ -19,6 +19,8 @@ Experimental Windows x64 build. The live wizard downloads Anomaly, Mod Organizer
 
 ## Troubleshooting
 
+If an older build reports "Suspicious compression ratio in ZIP entry" for a DDS texture during step 3, use the updated executable and resume from the same root and cache. Managed ZIP extraction now limits total expanded bytes, verifies actual output lengths and checks destination free space instead of rejecting high compression ratios alone. Path, entry-count, hash, duplicate and link protections remain; the 7-Zip listing ratio check is unchanged.
+
 For a step 3 path error on the old build, run the updated executable against the same root. It removes the GitHub revision wrapper before checking Windows path length. The final game paths must still fit Windows and MO2 limits. A corrupted repository ZIP is replaced after successful download, with the previous copy kept alongside it. Check pending-downloads.txt or missing-mods.txt in the cache when setup pauses. The Offline option applies to source review only.
 
 ## Build and test

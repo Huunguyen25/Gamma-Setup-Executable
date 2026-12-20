@@ -285,6 +285,7 @@ sealed class SevenZip
                 string wrapper = null;
                 bool strip = options.StripSingleTopLevel || !String.IsNullOrEmpty(options.ExpectedTopLevel);
                 var outputs = new Dictionary<ZipArchiveEntry,string>();
+                long outputBytes = 0;
                 var mapped = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                 var seen = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
                 foreach (var entry in zip.Entries)
@@ -306,8 +307,9 @@ sealed class SevenZip
                         Guard.Require(unixType == 0x8000 || unixType == 0x4000, "Unsupported special/symlink ZIP entry refused: " + safe);
 
                     Guard.Require(entry.Length >= 0 && entry.Length <= budget, "Oversized ZIP entry: " + safe);
-                    if (!isDir && entry.Length > 1048576 && entry.CompressedLength > 0)
-                        Guard.Require(entry.Length / entry.CompressedLength <= options.MaxCompressionRatio, "Suspicious compression ratio in ZIP entry: " + safe);
+                    // DDS textures and other valid game assets can compress well beyond 250:1.
+                    // Managed ZIP extraction enforces the total expanded budget here and checks
+                    // actual bytes before every write below; a ratio alone cannot identify a bomb.
                     budget -= entry.Length;
                     seen.Add(safe, isDir ? -1 : entry.Length);
                     if (strip)
@@ -328,8 +330,14 @@ sealed class SevenZip
                     var output = Guard.Child(dest, safe);
                     Guard.Require(mapped.Add(output), "Duplicate output: " + safe);
                     outputs.Add(entry, output);
+                    if (!isDir) outputBytes += entry.Length;
                 }
                 Guard.Require(outputs.Count > 0, "No matching content in ZIP archive.");
+                // Check the destination volume, not the archive's volume (the cache may be separate).
+                var drive = new DriveInfo(Path.GetPathRoot(Path.GetFullPath(dest)));
+                Guard.Require(outputBytes <= drive.AvailableFreeSpace,
+                    "Not enough free space on " + drive.Name + " to extract " + Path.GetFileName(source) +
+                    ". Free up space on that drive and resume.");
                 Directory.CreateDirectory(dest);
                 try
                 {

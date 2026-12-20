@@ -15,6 +15,7 @@ sealed class LiveFlowTests : HttpMessageHandler
     readonly Dictionary<string,byte[]> bodies = new Dictionary<string,byte[]>();
     int coreRequests;
     const string addon = "https://github.com/sample/test/releases/download/v1/a.zip";
+    const string texture = "76- Boomsticks and Sharpsticks - Mich/gamedata/textures/wpn/wpn_addon_crosshair_docter_dynamic.dds";
     const string camp = "203- YACS Better Campfire Saves (forces campfire saves but they are better) - Ishmaeel/gamedata/scripts/ish_campfire_saving.script";
 
     protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage req,CancellationToken token)
@@ -33,7 +34,8 @@ sealed class LiveFlowTests : HttpMessageHandler
         {
             using(var zip=new ZipArchive(output,ZipArchiveMode.Create,true))
                 foreach(var name in names)
-                    using(var writer=new StreamWriter(zip.CreateEntry(name).Open())) writer.Write("contents");
+                    using(var writer=new StreamWriter(zip.CreateEntry(name).Open()))
+                        writer.Write(name.EndsWith(".dds",StringComparison.Ordinal) ? new string('\0',2*1024*1024) : "contents");
             return output.ToArray();
         }
     }
@@ -100,7 +102,7 @@ sealed class LiveFlowTests : HttpMessageHandler
                 bodies[repo.ArchiveUrl]=Zip(entry,top+"G.A.M.M.A/modpack_patches/appdata/user.ltx");
             }
             else if(repo==SpecialRepos.GammaSetup)
-                bodies[repo.ArchiveUrl]=Zip(top+"modpack_addons/Fix/test.txt",top+"modpack_patches/appdata/user.ltx");
+                bodies[repo.ArchiveUrl]=Zip(top+"modpack_addons/Fix/test.txt",top+"modpack_patches/appdata/user.ltx",top+"modpack_addons/"+texture);
             else if(repo==SpecialRepos.GammaLargeFilesV2)
                 bodies[repo.ArchiveUrl]=Zip(top+"Large/test.txt");
             else bodies[repo.ArchiveUrl]=Zip(top+"P90/gamedata/weapons.txt");
@@ -111,6 +113,7 @@ sealed class LiveFlowTests : HttpMessageHandler
             Func<LiveInstallOutcome> run=()=>live.RunAsync(root,cache,null,CacheMode.Standard,CancellationToken.None,e=>{}).GetAwaiter().GetResult();
             var paused=run();
             Check(File.Exists(Guard.Child(root,"GAMMA/mods/"+camp)),"long GitHub path installed without wrapper");
+            Check(new FileInfo(Guard.Child(root,"GAMMA/mods/"+texture)).Length==2*1024*1024,"step 3 high-ratio texture installed");
             Check(paused.ManualCount==1 && !paused.Succeeded && !LiveSupport.Complete(root),"blocked download never signals success");
             string selected=Path.Combine(root,"download (1).zip");
             File.WriteAllBytes(selected,Zip("gamedata/test.txt"));
