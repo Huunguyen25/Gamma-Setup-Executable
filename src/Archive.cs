@@ -224,9 +224,12 @@ sealed class SevenZip
                 Guard.Require(Guard.Md5Digest(source, token).Equals(options.ExpectedMd5, StringComparison.OrdinalIgnoreCase),
                     "MD5 compatibility mismatch: " + Path.GetFileName(source));
             var listing = new List<string>();
+            string workParent = Path.GetDirectoryName(Path.GetFullPath(dest));
+            Guard.Require(!String.IsNullOrEmpty(workParent), "Invalid extraction destination.");
+            Directory.CreateDirectory(workParent);
             string typePart = String.IsNullOrEmpty(typeArg) ? "" : " " + typeArg;
             string cmdArgs = typePart + " -sccUTF-8 -- \"" + source + "\"";
-            Run(exe, "l -ba -slt" + cmdArgs, Path.GetDirectoryName(dest), token, line =>
+            Run(exe, "l -ba -slt" + cmdArgs, workParent, token, line =>
             {
                 Guard.Require(listing.Count < 4000000 && line.Length < 4096, "Archive listing too large.");
                 listing.Add(line);

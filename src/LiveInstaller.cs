@@ -262,6 +262,7 @@ sealed class LiveInstaller
         string workDir = Path.Combine(cacheDir, "work");
         Directory.CreateDirectory(installRoot);
         Directory.CreateDirectory(dlDir);
+        Directory.CreateDirectory(workDir);
         Directory.CreateDirectory(modsDir);
 
         var extractor = new SevenZip(sevenZrPath);

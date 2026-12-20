@@ -252,30 +252,30 @@ class Wizard : Form
         if (showAdvanced)
         {
             var adv = Put(body, new Panel { BackColor = Color.FromArgb(26, 32, 33) }, 2, 290, 690, 62);
-            ButtonAt(adv, "Local Anomaly…", 6, 12, 126, 36, () =>
+            ButtonAt(adv, "Anomaly .7z…", 6, 12, 114, 36, () =>
             {
                 using (var dialog = new OpenFileDialog { Filter = "Anomaly archive|*.7z" })
                     if (dialog.ShowDialog(this) == DialogResult.OK) { archive = dialog.FileName; LocationPage(); }
             });
-            ButtonAt(adv, "Cache folder…", 138, 12, 120, 36, () =>
+            ButtonAt(adv, "Cache…", 126, 12, 86, 36, () =>
             {
                 using (var dialog = new FolderBrowserDialog { Description = "Optional separate download cache folder" })
                     if (dialog.ShowDialog(this) == DialogResult.OK) { customCacheDir = dialog.SelectedPath; UpdatePath(); }
             });
-            ButtonAt(adv, cacheMode == CacheMode.Standard ? "Standard" : "Minimal", 264, 12, 92, 36, () =>
+            ButtonAt(adv, cacheMode == CacheMode.Standard ? "Standard" : "Minimal", 218, 12, 92, 36, () =>
             {
                 cacheMode = cacheMode == CacheMode.Standard ? CacheMode.Minimal : CacheMode.Standard;
                 LocationPage();
             });
-            ButtonAt(adv, "Check sources", 362, 12, 114, 36, async () =>
+            ButtonAt(adv, "Check sources", 316, 12, 126, 36, async () =>
             {
                 try { await RunReview(false); } catch (Exception e) { Info(e.Message); }
             });
-            ButtonAt(adv, "Verify", 482, 12, 76, 36, async () =>
+            ButtonAt(adv, "Verify", 448, 12, 86, 36, async () =>
             {
                 try { await RunReview(true); } catch (Exception e) { Info(e.Message); }
             });
-            ButtonAt(adv, "Maintenance…", 564, 12, 120, 36, () => MaintenancePage());
+            ButtonAt(adv, "Maintenance…", 540, 12, 144, 36, () => MaintenancePage());
         }
     }
 
@@ -413,7 +413,14 @@ class Wizard : Form
         string dir = Install.Validate(path.Text);
         if (!File.Exists(Path.Combine(dir, "install.json")))
         {
-            Info("No managed installation receipt found here yet.");
+            bool hasAnomaly = File.Exists(Path.Combine(dir, "Anomaly", "bin", "AnomalyDX11.exe"));
+            bool hasMo2 = File.Exists(Path.Combine(dir, "GAMMA", "ModOrganizer.exe"));
+            if (hasAnomaly && !hasMo2)
+                Info("Anomaly 1.5.3 is extracted in " + dir + ", but G.A.M.M.A. setup hasn't finished yet.\r\n\r\nClick 'Install G.A.M.M.A.' to continue from where it left off.");
+            else if (hasAnomaly && hasMo2)
+                Info("A live G.A.M.M.A. installation was found in " + dir + ".\r\n\r\nFull file-by-file repair only applies to receipt-tracked installs, so your files were left untouched.");
+            else
+                Info("Nothing is installed in " + dir + " yet.\r\n\r\nPick the folder where G.A.M.M.A. is installed or click 'Install G.A.M.M.A.' first.");
             return;
         }
         var receipt = InstallJob.LoadReceipt(dir);
@@ -456,8 +463,10 @@ class Wizard : Form
 
         stop = new CancellationTokenSource();
         var token = stop.Token;
+        string lastStep = "Preparing";
         IProgress<LiveProgressEvent> progress = new Progress<LiveProgressEvent>(ev =>
         {
+            lastStep = "Step " + ev.StepIndex + " of " + ev.TotalSteps + ": " + ev.Title;
             Log(ev.Title + " — " + ev.Detail);
             if (!body.Controls.Contains(stepLbl)) return;
             stepLbl.Text = "Step " + ev.StepIndex + " of " + ev.TotalSteps + ":  " + ev.Title;
@@ -522,9 +531,9 @@ class Wizard : Form
         }
         catch (Exception ex)
         {
-            Log("INSTALL ERROR: " + ex.Message);
+            Log("INSTALL ERROR (" + lastStep + "): " + ex.ToString());
             LocationPage();
-            Info("Something went wrong:\r\n" + ex.Message + "\r\n\r\nYour finished downloads were saved.");
+            Info("Failed during " + lastStep + ":\r\n\r\n" + ex.Message + "\r\n\r\nYour finished downloads were saved — click Install to resume.");
         }
         finally { stop.Dispose(); stop = null; }
     }
@@ -548,7 +557,15 @@ class Wizard : Form
                 if (verify)
                 {
                     if (!File.Exists(Path.Combine(root, "install.json")))
-                        throw new Exception("No managed installation receipt here yet.");
+                    {
+                        bool hasAnomaly = File.Exists(Path.Combine(root, "Anomaly", "bin", "AnomalyDX11.exe"));
+                        bool hasMo2 = File.Exists(Path.Combine(root, "GAMMA", "ModOrganizer.exe"));
+                        if (hasAnomaly && !hasMo2)
+                            throw new Exception("Anomaly 1.5.3 is extracted, but G.A.M.M.A. setup hasn't finished yet.\r\nClick 'Install G.A.M.M.A.' to continue.");
+                        if (hasAnomaly && hasMo2)
+                            return "Found Anomaly 1.5.3 and Mod Organizer 2 in " + root + ".\r\n(Live installs don't have a checksum receipt yet, so files were left untouched.)";
+                        throw new Exception("Nothing is installed in " + root + " yet. Click 'Install G.A.M.M.A.' first.");
+                    }
                     var report = InstallJob.VerifyDetailed(root, token);
                     return report.IsClean ? "All inventoried files match." : "Found " + report.MissingCount + " missing, " + report.CorruptCount + " changed.";
                 }

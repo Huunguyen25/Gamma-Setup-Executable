@@ -118,5 +118,18 @@ static class ArchiveTests
 
         // 11. MD5 helper produces valid 32-char lowercase hex.
         Assert(Guard.Md5Digest(validZip, none).Length == 32, "MD5 compatibility digest format");
+
+        // 12. Extracting .7z into a non-existent nested parent directory creates it automatically.
+        string nestedSrcDir = Directory.CreateDirectory(Path.Combine(dir, "nested_src")).FullName;
+        File.WriteAllText(Path.Combine(nestedSrcDir, "ok.txt"), "hello");
+        string nested7z = Path.Combine(dir, "nested.7z");
+        using (var proc = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(sevenZipPath, "a -t7z -bd -bso0 \"" + nested7z + "\" .") { WorkingDirectory = nestedSrcDir, UseShellExecute = false }))
+        {
+            proc.WaitForExit();
+            if (proc.ExitCode != 0) throw new Exception("nested 7z pack failed");
+        }
+        string nestedOut = Path.Combine(dir, "missing_parent", "deep", "out");
+        extractor.Extract(nested7z, Guard.Digest(nested7z, none), nestedOut, 10000, none);
+        Assert(File.ReadAllText(Path.Combine(nestedOut, "ok.txt")) == "hello", "7z extract creates missing parent working directory");
     }
 }
