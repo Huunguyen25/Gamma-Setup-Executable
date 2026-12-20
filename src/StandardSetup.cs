@@ -1,5 +1,8 @@
 using System;
 using System.IO;
+using System.Net;
+using System.Net.Http;
+using System.Text;
 using System.Linq;
 using System.Diagnostics;
 using System.Collections.Generic;
@@ -54,12 +57,149 @@ static class StandardSetup
     static string Ini(string root) => Path.Combine(root,"GAMMA","ModOrganizer.ini");
     static string Game(string root) => Path.Combine(root,"Anomaly");
     static string Ltx(string root) => Path.Combine(Game(root),"appdata","user.ltx");
+    const int SettingsLimit=2000000;
+
+    // The pinned GAMMA config includes the bare default_controls and unbindall
+    // commands as well as key/value commands. Require a renderer and sane text.
+    static bool ValidSettings(string text)
+    {
+        bool valid;
+        var entries=UserLtx.ParseLines(text,out valid);
+        return valid && entries.Any(e=>e.Key.Equals("renderer",StringComparison.OrdinalIgnoreCase));
+    }
+
+    static void CheckSettingsDirectory(string root)
+    {
+        Guard.Plain(root);
+        Guard.Plain(Game(root));
+        string dir=Path.GetDirectoryName(Ltx(root));
+        if(Directory.Exists(dir)) Guard.Plain(dir);
+    }
+
+    // A null value means the file is absent; false means it is temporarily
+    // unreadable (for example, X-Ray still owns a write handle).
+    static bool ObserveSettings(string root,out string content)
+    {
+        content=null;
+        CheckSettingsDirectory(root);
+        string path=Ltx(root);
+        if(!File.Exists(path)) return true;
+        Guard.Plain(path);
+        try
+        {
+            using(var file=new FileStream(path,FileMode.Open,FileAccess.Read,FileShare.Read))
+            {
+                Guard.Require(file.Length<=SettingsLimit,"Existing user.ltx is unexpectedly large; it was left untouched.");
+                using(var reader=new StreamReader(file,Encoding.UTF8,true)) content=reader.ReadToEnd();
+            }
+            return true;
+        }
+        catch(IOException) {return false;}
+    }
+
     static bool SettingsExist(string root)
     {
-        string f=Ltx(root);
-        if(!File.Exists(f)) return false;
-        Guard.Plain(f);
-        return new FileInfo(f).Length>0;
+        // Layout checks can run before extraction has created Anomaly.
+        if(!Directory.Exists(Game(root))) return false;
+        string content;
+        return ObserveSettings(root,out content) && ValidSettings(content);
+    }
+
+    // Reuse the same small SHA-256-pinned definition as Advanced, via the
+    // existing verified cache. Bound the entire attempt so offline Standard
+    // installations can quickly fall back to game-generated settings.
+    internal static byte[] LoadPinnedDefaults(string root,CancellationToken token)
+    {
+        using(var timeout=CancellationTokenSource.CreateLinkedTokenSource(token))
+        using(var handler=new HttpClientHandler {AllowAutoRedirect=false,AutomaticDecompression=DecompressionMethods.GZip|DecompressionMethods.Deflate})
+        using(var client=new HttpClient(handler) {Timeout=Timeout.InfiniteTimeSpan})
+        {
+            timeout.CancelAfter(TimeSpan.FromSeconds(12));
+            var options=new DownloadOptions {EnforceCatalogAllowlist=true,MaxRetries=1,StallTimeout=TimeSpan.FromSeconds(8)};
+            var cache=new Cache(LiveSupport.CacheDir(root),client,options);
+            string hash=Catalog.Hashes[Catalog.Defaults];
+            string file=cache.Get(hash,null,Catalog.Raw+Catalog.Defaults,SettingsLimit,timeout.Token).GetAwaiter().GetResult();
+            Guard.Plain(file);
+            using(var input=new FileStream(file,FileMode.Open,FileAccess.Read,FileShare.Read))
+            {
+                Guard.Require(input.Length<=SettingsLimit,"Default user.ltx exceeds the size limit.");
+                using(var buffer=new MemoryStream())
+                {
+                    input.CopyTo(buffer);
+                    token.ThrowIfCancellationRequested();
+                    return buffer.ToArray();
+                }
+            }
+        }
+    }
+
+    // Publish only if the destination is still missing. File.Move is atomic on
+    // the same volume and, unlike a replace, will never overwrite user settings.
+    static void PublishNewSettings(string root,byte[] bytes,CancellationToken token)
+    {
+        CheckSettingsDirectory(root);
+        string path=Ltx(root);
+        string dir=Directory.CreateDirectory(Path.GetDirectoryName(path)).FullName;
+        Guard.Plain(dir);
+        string temp=Path.Combine(dir,".user-ltx-"+Guid.NewGuid().ToString("N")+".tmp");
+        try
+        {
+            using(var output=new FileStream(temp,FileMode.CreateNew,FileAccess.Write,FileShare.None))
+            {
+                output.Write(bytes,0,bytes.Length);
+                output.Flush(true);
+            }
+            token.ThrowIfCancellationRequested();
+            try {File.Move(temp,path);}
+            catch(IOException)
+            {
+                // Another process may have initialized the file in the meantime.
+                // Reuse a valid file, but do not replace an invalid one.
+                if(!SettingsExist(root)) throw;
+            }
+        }
+        finally {if(File.Exists(temp)) File.Delete(temp);}
+    }
+
+    // Injectable loader and game fallback keep the decision path testable
+    // offline; only the production wrapper knows how to launch the executable.
+    internal static bool InitializeSettings(string root,CancellationToken token,Action<string> progress,
+        Func<CancellationToken,byte[]> loadDefaults,Func<bool> launchFallback)
+    {
+        token.ThrowIfCancellationRequested();
+        if(SettingsExist(root)) return true;
+        Guard.Require(!File.Exists(Ltx(root)),
+            "Existing user.ltx is unreadable or does not look valid. It was left untouched. Back it up and move it aside before resuming if you want to regenerate settings.");
+
+        progress("Preparing verified GAMMA settings (no game launch needed)…");
+        byte[] bytes=null;
+        try
+        {
+            bytes=loadDefaults(token);
+            token.ThrowIfCancellationRequested();
+            Guard.Require(bytes!=null && bytes.Length>0 && bytes.Length<=SettingsLimit,"Default user.ltx is empty or exceeds the size limit.");
+            using(var input=new MemoryStream(bytes))
+                Guard.Require(Guard.Hash(input,token)==Catalog.Hashes[Catalog.Defaults],"Default user.ltx checksum mismatch.");
+            Guard.Require(ValidSettings(new UTF8Encoding(false,true).GetString(bytes).TrimStart('\uFEFF')),"Pinned user.ltx is not a valid settings file.");
+        }
+        catch(Exception ex) when(ex is IOException || ex is InvalidDataException || ex is UnauthorizedAccessException ||
+            ex is HttpRequestException || ex is WebException || ex is OperationCanceledException || ex is DecoderFallbackException)
+        {
+            token.ThrowIfCancellationRequested(); // a real Stop must never start X-Ray
+            bytes=null;
+            progress("Verified settings unavailable; falling back to Anomaly initialization.");
+        }
+
+        token.ThrowIfCancellationRequested();
+        // The user or another process may have generated settings during the fetch.
+        if(SettingsExist(root)) return true;
+        Guard.Require(!File.Exists(Ltx(root)),"Existing user.ltx appeared but is not valid. It was left untouched; close Anomaly and review the file before resuming.");
+        if(bytes==null)
+            return launchFallback() && SettingsExist(root);
+        PublishNewSettings(root,bytes,token);
+        Guard.Require(SettingsExist(root),"Could not verify the created user.ltx.");
+        progress("Verified user.ltx is ready; skipping Anomaly launch.");
+        return true;
     }
 
     internal static bool CorrectMo2(string root)
@@ -212,41 +352,61 @@ static class StandardSetup
         {
             if(other!=null) throw new InvalidOperationException("Anomaly is already running. Close it before resuming setup.");
         }
+        return InitializeSettings(root,token,progress,ct=>LoadPinnedDefaults(root,ct),()=>GenerateSettingsInGame(root,exe,token,progress));
+    }
+
+    // No arbitrary new-folder heuristic: watch user.ltx specifically and only
+    // close the process we started. Some X-Ray builds only flush it on close.
+    internal static bool ShouldCloseInitializedGame(TimeSpan? responsiveFor,TimeSpan? unchangedFor,bool validSettings)
+    {
+        if(!responsiveFor.HasValue || !unchangedFor.HasValue || unchangedFor.Value<TimeSpan.FromSeconds(3)) return false;
+        return (validSettings && responsiveFor.Value>=TimeSpan.FromSeconds(10)) ||
+            responsiveFor.Value>=TimeSpan.FromSeconds(60);
+    }
+
+    static bool GenerateSettingsInGame(string root,string exe,CancellationToken token,Action<string> progress)
+    {
+        token.ThrowIfCancellationRequested();
+        using(var other=Existing(exe))
+        {
+            if(other!=null) throw new InvalidOperationException("Anomaly is already running. Close it before resuming setup.");
+        }
         if(SettingsExist(root)) return true;
+        Guard.Require(!File.Exists(Ltx(root)),"Existing user.ltx was left untouched; close Anomaly and review it before resuming.");
         progress("Starting Anomaly DX11 to generate user.ltx…");
         using(var game=Start(exe,Path.GetDirectoryName(exe)))
         {
-            DateTime until=DateTime.UtcNow.AddMinutes(3);
-            DateTime? stable=null;
-            long length=-1;
-            DateTime stamp=DateTime.MinValue;
-            bool closeSent=false;
-            DateTime? windowReady=null;
+            var clock=Stopwatch.StartNew();
+            TimeSpan? stableSince=null,windowSince=null;
+            TimeSpan nextCloseAttempt=TimeSpan.Zero;
+            string last=null;
+            bool valid=false, closeSent=false;
             try
             {
-                while(DateTime.UtcNow<until)
+                while(clock.Elapsed<TimeSpan.FromMinutes(3))
                 {
                     token.ThrowIfCancellationRequested();
                     if(game.HasExited) return SettingsExist(root);
                     game.Refresh();
+                    var now=clock.Elapsed;
                     if(game.MainWindowHandle!=IntPtr.Zero && game.Responding)
-                    {if(!windowReady.HasValue) windowReady=DateTime.UtcNow;}
-                    else windowReady=null;
-                    if(SettingsExist(root))
+                    {if(!windowSince.HasValue) windowSince=now;}
+                    else windowSince=null;
+                    string current;
+                    if(!ObserveSettings(root,out current))
+                    {stableSince=null;valid=false;}
+                    else if(!stableSince.HasValue || !String.Equals(last,current,StringComparison.Ordinal))
+                    {last=current;stableSince=now;valid=ValidSettings(current);}
+
+                    if(!closeSent && now>=nextCloseAttempt && ShouldCloseInitializedGame(
+                        windowSince.HasValue?(TimeSpan?)(now-windowSince.Value):null,
+                        stableSince.HasValue?(TimeSpan?)(now-stableSince.Value):null,valid))
                     {
-                        var info=new FileInfo(Ltx(root));
-                        if(info.Length!=length || info.LastWriteTimeUtc!=stamp) {stable=DateTime.UtcNow;length=info.Length;stamp=info.LastWriteTimeUtc;}
-                    }
-                    // Some X-Ray builds write user.ltx only during shutdown. Give the visible,
-                    // responsive game window time to initialize, then request a normal close.
-                    if(!closeSent && windowReady.HasValue &&
-                       ((stable.HasValue && DateTime.UtcNow-stable.Value>TimeSpan.FromSeconds(10) && DateTime.UtcNow-windowReady.Value>TimeSpan.FromSeconds(20)) ||
-                       DateTime.UtcNow-windowReady.Value>TimeSpan.FromSeconds(60)))
-                    {
-                        progress("Closing initialized Anomaly normally; checking user.ltx…");
+                        progress("Closing initialized Anomaly normally; checking user.ltx after exit…");
+                        nextCloseAttempt=now+TimeSpan.FromSeconds(3);
                         closeSent=game.CloseMainWindow();
                     }
-                    Sleep(token);
+                    Sleep(token,500);
                 }
                 return false;
             }

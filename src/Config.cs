@@ -42,7 +42,7 @@ static class UserLtx
             if (!m.Success)
             {
                 // Unrecognized line; keep as raw if rest looks valid.
-                if (Regex.IsMatch(line, @"^unbindall$", RegexOptions.IgnoreCase))
+                if (Regex.IsMatch(line, @"^(?:unbindall|default_controls)$", RegexOptions.IgnoreCase))
                 {
                     entries.Add(new KeyValuePair<string, string>("__raw__" + entries.Count, line));
                     validSettingLines++;

@@ -1,6 +1,9 @@
 using System;
 using System.IO;
 using System.Linq;
+using System.Text;
+using System.Threading;
+using System.Net.Http;
 
 static class StandardTests
 {
@@ -10,8 +13,104 @@ static class StandardTests
         try{action();}catch(InvalidDataException){Console.WriteLine("PASS "+msg);return;}
         throw new Exception(msg);
     }
+    static string SettingsRoot(string parent,string name)
+    {
+        string root=Directory.CreateDirectory(Path.Combine(parent,name)).FullName;
+        Directory.CreateDirectory(Path.Combine(root,"Anomaly"));
+        return root;
+    }
+    static string SettingsFile(string root) => Path.Combine(root,"Anomaly","appdata","user.ltx");
+    static void WriteSettings(string root,string content)
+    {
+        string path=SettingsFile(root);
+        Directory.CreateDirectory(Path.GetDirectoryName(path));
+        File.WriteAllText(path,content);
+    }
+
+    static void TestSettings(string parent)
+    {
+        var token=CancellationToken.None;
+        Action<string> progress=_=>{};
+        string config="default_controls\r\nunbindall\r\nrenderer renderer_r4\r\nrs_v_sync off\r\n";
+        byte[] defaults=new UTF8Encoding(false).GetBytes(config);
+        string savedHash=Catalog.Hashes[Catalog.Defaults];
+        try
+        {
+            // Fixture only: the production pin remains the actual upstream SHA-256.
+            Catalog.Hashes[Catalog.Defaults]=Guard.Hash(new MemoryStream(defaults),token);
+            string root=SettingsRoot(parent,"standard-settings");
+            int fetched=0,launched=0;
+            Func<CancellationToken,byte[]> fetch=ct=>{fetched++;return defaults;};
+            Func<bool> launch=()=>{launched++;return false;};
+            Check(StandardSetup.InitializeSettings(root,token,progress,fetch,launch) && fetched==1 && launched==0 &&
+                File.ReadAllBytes(SettingsFile(root)).SequenceEqual(defaults),"Standard writes exact pinned defaults and skips game launch");
+            WriteSettings(root,"renderer renderer_r4\r\nrs_v_sync on\r\n");
+            string custom=File.ReadAllText(SettingsFile(root));
+            Check(StandardSetup.InitializeSettings(root,token,progress,fetch,launch) && fetched==1 && launched==0 &&
+                File.ReadAllText(SettingsFile(root))==custom,"valid custom user.ltx reused without fetch, rewrite or game launch");
+
+            WriteSettings(root,"not-a-valid-command");
+            Reject(()=>StandardSetup.InitializeSettings(root,token,progress,fetch,launch),"invalid existing settings require explicit intervention");
+            Check(File.ReadAllText(SettingsFile(root))=="not-a-valid-command" && fetched==1 && launched==0,"invalid existing user.ltx is never reset automatically");
+
+            string cached=SettingsRoot(parent,"standard-settings-cached");
+            string cacheDir=Directory.CreateDirectory(LiveSupport.CacheDir(cached)).FullName;
+            File.WriteAllBytes(Path.Combine(cacheDir,Catalog.Hashes[Catalog.Defaults]),defaults);
+            Check(StandardSetup.InitializeSettings(cached,token,progress,ct=>StandardSetup.LoadPinnedDefaults(cached,ct),launch) &&
+                File.ReadAllBytes(SettingsFile(cached)).SequenceEqual(defaults) && launched==0,"real pinned-default loader reuses verified cache entirely offline");
+
+            string race=SettingsRoot(parent,"standard-settings-race");
+            Check(StandardSetup.InitializeSettings(race,token,progress,ct=>{WriteSettings(race,custom);return defaults;},launch) &&
+                File.ReadAllText(SettingsFile(race))==custom && launched==0,"settings created during retrieval are preserved");
+
+            string offline=SettingsRoot(parent,"standard-settings-offline");
+            Check(StandardSetup.InitializeSettings(offline,token,progress,ct=>{throw new HttpRequestException("offline");},
+                ()=>{launched++;Check(!File.Exists(SettingsFile(offline)),"unavailable defaults never produce unverified settings");WriteSettings(offline,custom);return true;}) &&
+                launched==1,"network failure uses game-generated settings");
+
+            string tampered=SettingsRoot(parent,"standard-settings-tampered");
+            Check(StandardSetup.InitializeSettings(tampered,token,progress,ct=>Encoding.UTF8.GetBytes(custom),
+                ()=>{launched++;Check(!File.Exists(SettingsFile(tampered)),"hash mismatch never publishes settings");WriteSettings(tampered,config);return true;}) &&
+                launched==2,"untrusted defaults fall back to game");
+
+            byte[] malformed=Encoding.UTF8.GetBytes("broken config without renderer");
+            Catalog.Hashes[Catalog.Defaults]=Guard.Hash(new MemoryStream(malformed),token);
+            string invalid=SettingsRoot(parent,"standard-settings-malformed");
+            Check(!StandardSetup.InitializeSettings(invalid,token,progress,ct=>malformed,()=>{launched++;return true;}) &&
+                launched==3 && !File.Exists(SettingsFile(invalid)),"syntactically unsuitable defaults rejected and fallback must actually generate settings");
+            Catalog.Hashes[Catalog.Defaults]=Guard.Hash(new MemoryStream(defaults),token);
+
+            string canceled=SettingsRoot(parent,"standard-settings-canceled");
+            using(var stop=new CancellationTokenSource())
+            {
+                try
+                {
+                    StandardSetup.InitializeSettings(canceled,stop.Token,progress,ct=>{stop.Cancel();throw new OperationCanceledException(ct);},launch);
+                    throw new Exception("cancellation ignored");
+                }
+                catch(OperationCanceledException) {}
+            }
+            Check(launched==3 && !File.Exists(SettingsFile(canceled)),"Stop during default retrieval never launches Anomaly");
+
+            string timeout=SettingsRoot(parent,"standard-settings-timeout");
+            Check(StandardSetup.InitializeSettings(timeout,token,progress,ct=>{throw new OperationCanceledException();},
+                ()=>{WriteSettings(timeout,config);return true;}),"internal download timeout permits fallback rather than treating it as Stop");
+        }
+        finally {Catalog.Hashes[Catalog.Defaults]=savedHash;}
+
+        Func<double,TimeSpan> sec=TimeSpan.FromSeconds;
+        Check(!StandardSetup.ShouldCloseInitializedGame(null,sec(5),true),"fallback cannot close a nonresponsive game");
+        Check(!StandardSetup.ShouldCloseInitializedGame(sec(10),sec(2),true),"fallback waits for stable settings");
+        Check(!StandardSetup.ShouldCloseInitializedGame(sec(4),sec(3),true),"fallback gives game window time to initialize");
+        Check(StandardSetup.ShouldCloseInitializedGame(sec(10),sec(3),true),"fallback closes after responsive window and stable valid settings");
+        Check(!StandardSetup.ShouldCloseInitializedGame(sec(59),sec(20),false) &&
+            !StandardSetup.ShouldCloseInitializedGame(sec(60),null,false),"fallback waits for shutdown-only settings and avoids closing while file is unreadable");
+        Check(StandardSetup.ShouldCloseInitializedGame(sec(60),sec(3),false),"fallback supports engines that write settings at graceful shutdown");
+    }
+
     public static void Run(string parent)
     {
+        TestSettings(parent);
         string fresh=Path.Combine(parent,"new-install");
         string resolved=Path.Combine(fresh,"STALKER");
         Check(LiveSupport.ChooseRoot(fresh)==resolved && !Directory.Exists(fresh),"new selected parent resolves to STALKER without writing during preview");
