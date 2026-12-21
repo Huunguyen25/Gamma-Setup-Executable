@@ -55,7 +55,7 @@ static class Guard
     {
         using (var sha = SHA256.Create())
         {
-            var buffer = new byte[1024 * 1024];
+            var buffer = new byte[stream.CanSeek ? Math.Max(1,Math.Min(stream.Length,1024*1024)) : 1024*1024];
             int n;
             while ((n = stream.Read(buffer, 0, buffer.Length)) > 0)
             {

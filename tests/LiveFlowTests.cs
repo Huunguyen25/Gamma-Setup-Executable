@@ -16,6 +16,7 @@ sealed class LiveFlowTests : HttpMessageHandler
     int coreRequests;
     int modDbRequests;
     const string addon = "https://github.com/sample/test/releases/download/v1/a.zip";
+    const string sound="105- Re-sound for BAS snipers and pistols - Rex1534";
     const string texture = "76- Boomsticks and Sharpsticks - Mich/gamedata/textures/wpn/wpn_addon_crosshair_docter_dynamic.dds";
     const string camp = "203- YACS Better Campfire Saves (forces campfire saves but they are better) - Ishmaeel/gamedata/scripts/ish_campfire_saving.script";
 
@@ -37,7 +38,7 @@ sealed class LiveFlowTests : HttpMessageHandler
             using(var zip=new ZipArchive(output,ZipArchiveMode.Create,true))
                 foreach(var name in names)
                     using(var writer=new StreamWriter(zip.CreateEntry(name).Open()))
-                        writer.Write(name.EndsWith(".dds",StringComparison.Ordinal) ? new string('\0',2*1024*1024) : "contents");
+                        writer.Write(name.EndsWith(".dds",StringComparison.Ordinal) ? new string('\0',2*1024*1024) : name.Contains("modpack_addons/") && name.EndsWith("shared.txt") ? "overlay" : "contents");
             return output.ToArray();
         }
     }
@@ -89,11 +90,13 @@ sealed class LiveFlowTests : HttpMessageHandler
         File.WriteAllText(settings,"my settings");
         Check(LiveSupport.ChooseRoot(root,true)==root && LiveSupport.InProgress(root),"resume original layout without nesting");
         string maker="Audio\n"+addon+"\t0\t- Dev\tTest\n"+String.Concat(Enumerable.Range(1,4).Select(n=>"https://www.moddb.com/addons/start/"+n+"\t0\t- Dev\tBlocked "+n+"\n"))+
-            String.Concat(Enumerable.Repeat("Group\n",305))+
+            String.Concat(Enumerable.Repeat("Group\n",98))+
+            addon+"\t0\t- Rex1534\tRe-sound for BAS snipers and pistols\n"+
+            String.Concat(Enumerable.Repeat("Group\n",206))+
             Catalog.GammaLargeFilesPlaceholderUrl+"\t0\t- Team\tGunslinger Guns for Anomaly\n";
         Bind(Catalog.Maker,maker);
         Bind(Catalog.Order,"+2- Test - Dev\n"+String.Concat(Enumerable.Range(1,4).Select(n=>"+"+(n+2)+"- Blocked "+n+" - Dev\n"))+
-            "+312- Gunslinger Guns for Anomaly - Team\n");
+            "+"+sound+"\n+312- Gunslinger Guns for Anomaly - Team\n");
         Bind(Catalog.Defaults,"default_controls\n");
         bodies[ApiCatalog.Endpoint]=Encoding.UTF8.GetBytes("<html>unexpected</html>");
         foreach(var repo in new[]{SpecialRepos.StalkerGamma,SpecialRepos.GammaSetup,SpecialRepos.GammaLargeFilesV2,SpecialRepos.TeivazGunslinger})
@@ -103,7 +106,7 @@ sealed class LiveFlowTests : HttpMessageHandler
             {
                 string entry=top+"G.A.M.M.A/modpack_addons/"+camp;
                 Check(Path.Combine(dl,entry).Length>=248,"original step 3 path exceeded the limit");
-                bodies[repo.ArchiveUrl]=Zip(entry,top+"G.A.M.M.A/modpack_patches/appdata/user.ltx");
+                bodies[repo.ArchiveUrl]=Zip(entry,top+"G.A.M.M.A/modpack_addons/"+sound+"/gamedata/shared.txt",top+"G.A.M.M.A/modpack_patches/appdata/user.ltx");
             }
             else if(repo==SpecialRepos.GammaSetup)
                 bodies[repo.ArchiveUrl]=Zip(top+"modpack_addons/Fix/test.txt",top+"modpack_patches/appdata/user.ltx",top+"modpack_addons/"+texture);
@@ -116,35 +119,67 @@ sealed class LiveFlowTests : HttpMessageHandler
             var live=new LiveInstaller(tool,client);
             var events=new System.Collections.Concurrent.ConcurrentBag<LiveProgressEvent>();
             Func<LiveInstallOutcome> run=()=>live.RunAsync(root,cache,null,CacheMode.Standard,CancellationToken.None,e=>events.Add(e)).GetAwaiter().GetResult();
+            string seeded=Directory.CreateDirectory(Guard.Child(root,"GAMMA/mods/"+sound)).FullName;
+            File.WriteAllText(Path.Combine(seeded,"meta.ini"),"legacy");
+            File.WriteAllText(Path.Combine(seeded,"custom.txt"),"keep");
+            var candidate=Directory.CreateDirectory(Path.Combine(root,"candidate")).FullName;
+            File.WriteAllText(Path.Combine(candidate,"meta.ini"),"new");
+            File.WriteAllText(Path.Combine(candidate,"payload.txt"),"new");
+            var blockedPath=Path.Combine(root,"file-not-directory");
+            File.WriteAllText(blockedPath,"test");
+            try
+            {
+                BaseReceipt.Publish(Path.Combine(blockedPath,"receipt.json"),candidate,seeded,"recipe",new string('a',64),CancellationToken.None);
+                throw new Exception("Receipt write unexpectedly succeeded");
+            }
+            catch(IOException) { }
+            Check(File.ReadAllText(Path.Combine(seeded,"meta.ini"))=="legacy" &&
+                !File.Exists(Path.Combine(seeded,"payload.txt")),"failed receipt write restores the original folder");
             var paused=run();
-            Check(File.Exists(Guard.Child(root,"GAMMA/mods/"+camp)),"long GitHub path installed without wrapper");
-            Check(new FileInfo(Guard.Child(root,"GAMMA/mods/"+texture)).Length==2*1024*1024,"step 3 high-ratio texture installed");
-            Check(paused.ManualCount==5 && !paused.Succeeded && !LiveSupport.Complete(root),"blocked downloads never signal success");
+            Check(!File.Exists(Guard.Child(root,"GAMMA/mods/"+camp)),"pending bases defer final overlays");
+            Check(paused.ManualDownloads.Any(m=>m.Name.StartsWith("Re-sound")),"#105 overlay-only tree still requires its archive");
+            Check(paused.ManualCount==6 && !paused.Succeeded && !LiveSupport.Complete(root),"blocked downloads never signal success");
             Check(modDbRequests==3 && paused.ManualDownloads.Count(m=>m.Deferred)==1,
                 "provider pauses after three HTTP failures and defers remaining requests");
-            Check(paused.ManualDownloads.Count(m=>m.Reason.Contains("HTTP 403"))==5,
+            Check(paused.ManualDownloads.Count(m=>m.Reason.Contains("HTTP 403"))==6,
                 "actual HTTP status preserved instead of empty response");
             Check(events.Any(e=>e.Title.StartsWith("Checked") && e.Detail.StartsWith("Pending:") && e.Percent<100),"progress distinguishes failed work");
             var breaker=new ModDbCircuit(); breaker.Failure("HTTP 429",true);
             Check(breaker.Paused,"rate limit pauses provider immediately");
-            var stamp=String.Join("|",new[]{SpecialRepos.StalkerGamma,SpecialRepos.GammaSetup,SpecialRepos.GammaLargeFilesV2,SpecialRepos.TeivazGunslinger}.Select(r=>r.CommitSha))+"|"+Catalog.Hashes[Catalog.Maker];
-            string checkpoint=Path.Combine(cache,"live-core-checkpoint.json");
-            Check(LiveSupport.CoreReady(checkpoint,root,stamp,CancellationToken.None),"core checkpoint recorded");
-            string small=Path.Combine(root,"GAMMA","mods","Large","test.txt");
-            File.Delete(small);
-            Check(!LiveSupport.CoreReady(checkpoint,root,stamp,CancellationToken.None),"missing core file invalidates checkpoint");
-            File.WriteAllText(small,"contents");
-            Check(!LiveSupport.CoreReady(checkpoint,root,stamp+"changed",CancellationToken.None),"revision changes invalidate checkpoint");
             var same=new List<Mod>{new Mod{Number=1,Source="https://www.moddb.com/addons/start/1",Archive="a.zip"},new Mod{Number=2,Source="https://www.moddb.com/addons/start/1",Archive="a.zip"},new Mod{Number=3,Source="https://www.moddb.com/addons/start/2",Archive="a.zip"}};
             var names=LiveSupport.SafeArchiveNames(same,m=>m.Archive);
             Check(names[1]==names[2] && names[1]!=names[3],"same filename across distinct sources isolated while shared identity deduplicates");
             string selected=Path.Combine(root,"download (1).zip");
-            File.WriteAllBytes(selected,Zip("gamedata/test.txt"));
+            File.WriteAllBytes(selected,Zip("gamedata/test.txt","gamedata/shared.txt"));
             foreach(var pending in paused.ManualDownloads) live.SelectedFiles[pending.FileName]=selected;
             events=new System.Collections.Concurrent.ConcurrentBag<LiveProgressEvent>();
+            using(var cancel=new CancellationTokenSource())
+            {
+                try
+                {
+                    live.RunAsync(root,cache,null,CacheMode.Standard,cancel.Token,e=>{
+                        if(e.Title=="Applying "+SpecialRepos.GammaSetup.Repo) cancel.Cancel();
+                    }).GetAwaiter().GetResult();
+                    throw new Exception("Unexpected success on cancellation");
+                }
+                catch(OperationCanceledException) { }
+            }
+            Check(!LiveSupport.Complete(root),"interrupted overlays cannot mark setup complete");
+            string shared=Guard.Child(seeded,"gamedata/shared.txt");
+            Check(File.ReadAllText(shared)=="overlay","definition wins a base collision");
+            var damaged=Guard.Child(root,"GAMMA/mods/2- Test - Dev/gamedata/test.txt");
+            File.WriteAllText(damaged,"tampered");
+            // Simulate a restart where the manually selected source for intact
+            // bases is gone. Only the two damaged recipes need it again.
+            foreach(var item in paused.ManualDownloads.Where(m=>m.Name.StartsWith("Blocked")))
+                live.SelectedFiles.Remove(item.FileName);
             var done=run();
-            Check(events.Any(e=>e.Title=="Core GAMMA files already applied") && !events.Any(e=>e.Title.StartsWith("Extracting ")),
-                "resume skips core extraction when checkpoint is valid");
+            Check(done.SkippedMods==4 && done.InstalledMods==2,"only changed bases rebuilt on resume");
+            Check(File.ReadAllText(damaged)=="contents","same-length changed file repaired");
+            Check(File.ReadAllText(shared)=="overlay" && File.Exists(Guard.Child(seeded,"gamedata/test.txt")) &&
+                File.ReadAllText(Path.Combine(seeded,"custom.txt"))=="keep","#105 preserves base, overlay and unrelated user content");
+            Check(File.Exists(Guard.Child(root,"GAMMA/mods/"+camp)),"long GitHub path installed without wrapper");
+            Check(new FileInfo(Guard.Child(root,"GAMMA/mods/"+texture)).Length==2*1024*1024,"step 3 high-ratio texture installed");
             Check(modDbRequests==3,"manual archives still work after provider pause");
             Check(done.Succeeded && LiveSupport.Complete(root) && coreRequests==4,"manual retry reused all four repository archives");
             Check(File.Exists(selected) && LiveSupport.VerifyLayout(root).StartsWith("DX11"),"manual archive kept and layout verified");

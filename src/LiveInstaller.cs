@@ -488,52 +488,15 @@ sealed class LiveInstaller
             Detail=mods.Count(m=>!String.IsNullOrEmpty(m.Md5))+" entries have published compatibility checksums.",Percent=-1});
         var coreRepos = new[] { SpecialRepos.StalkerGamma, SpecialRepos.GammaSetup, SpecialRepos.GammaLargeFilesV2, SpecialRepos.TeivazGunslinger };
         string coreStamp = String.Join("|",coreRepos.Select(r=>r.CommitSha)) + "|" + Catalog.Hashes[Catalog.Maker];
-        string checkpoint = Path.Combine(cacheDir,"live-core-checkpoint.json");
-        if (LiveSupport.CoreReady(checkpoint,installRoot,coreStamp,token))
-            progress(new LiveProgressEvent { StepIndex=3, Title="Core GAMMA files already applied", Detail="Resuming from validated file-presence checkpoint.", Percent=-1 });
-        else
-        {
-        if(File.Exists(checkpoint)) { Guard.Plain(checkpoint); File.Delete(checkpoint); }
-        var coreFiles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        int repoIndex=0;
-        foreach (var repo in coreRepos)
+        var profileNames=Catalog.Profile(modlistTxt);
+        var coreArchives=new Dictionary<SpecialRepoSpec,string>();
+        foreach(var repo in coreRepos)
         {
             token.ThrowIfCancellationRequested();
-            string repoZip = Path.Combine(dlDir, repo.Repo + "-" + repo.CommitSha.Substring(0, 8) + ".zip");
-            if (!LiveSupport.HasPayload(repoZip))
-                await DownloadToFileAsync(repo.ArchiveUrl, repoZip, "Downloading " + repo.Repo, 3, -1, token, progress).ConfigureAwait(false);
-            string repoSha = Guard.Digest(repoZip, token);
-            string repoOut = Path.Combine(workDir, "r"+(++repoIndex)+"-"+Guid.NewGuid().ToString("N").Substring(0,6));
-            progress(new LiveProgressEvent { StepIndex = 3, Title = "Extracting " + repo.Repo, Detail = "Applying core GAMMA files…", Percent = -1 });
-            try
-            {
-                extractor.Extract(repoZip,repoSha,repoOut,new ArchiveOptions {
-                    ExpandedBudget=30L*1024*1024*1024, StripSingleTopLevel=true,
-                    ExpectedTopLevel=repo.ArchivePrefix+"-"+repo.CommitSha,
-                    ProjectPath=name=>LiveSupport.Project(repo,name)
-                },token);
-                if(repo==SpecialRepos.StalkerGamma || repo==SpecialRepos.GammaSetup)
-                {
-                    CopyDirectory(Path.Combine(repoOut,"m"),modsDir,true,token);
-                    CopyDirectory(Path.Combine(repoOut,"p"),anomalyDir,true,token);
-                    LiveSupport.TrackOverlay(coreFiles,Path.Combine(repoOut,"m"),modsDir,false);
-                    LiveSupport.TrackOverlay(coreFiles,Path.Combine(repoOut,"p"),anomalyDir,false);
-                }
-                else if(repo==SpecialRepos.TeivazGunslinger)
-                {
-                    var guns=mods.Single(m=>m.Number==312 && m.Name=="Gunslinger Guns for Anomaly");
-                    LiveSupport.ApplyGuns(repoOut,Guard.Child(modsDir,guns.Folder),token,coreFiles);
-                }
-                else
-                {
-                    SpecialRepos.OverlayDirectory(repoOut,modsDir,true,true,token);
-                    LiveSupport.TrackOverlay(coreFiles,repoOut,modsDir,true,true);
-                }
-            }
-            finally { if(Directory.Exists(repoOut)) Directory.Delete(repoOut,true); }
-        }
-
-        LiveSupport.SaveCoreCheckpoint(checkpoint,installRoot,coreStamp,coreFiles);
+            var zip=Path.Combine(dlDir,repo.Repo+"-"+repo.CommitSha.Substring(0,8)+".zip");
+            if(!LiveSupport.HasPayload(zip))
+                await DownloadToFileAsync(repo.ArchiveUrl,zip,"Downloading "+repo.Repo,3,-1,token,progress).ConfigureAwait(false);
+            coreArchives.Add(repo,zip);
         }
 
         // Step 4: Individual mods (concurrent download + verify + extract)
@@ -585,18 +548,23 @@ sealed class LiveInstaller
                 try
                 {
                     token.ThrowIfCancellationRequested();
-                    string modFolder = Path.Combine(modsDir, mod.Folder);
-                    string prior=journal.Get(journalKey);
-                    if ((prior==null || prior=="Installed") && File.Exists(Path.Combine(modFolder,"meta.ini")) && SevenZip.Files(modFolder).Any(f=>!f.EndsWith("meta.ini",StringComparison.OrdinalIgnoreCase)))
+                    string modFolder=Guard.Child(modsDir,mod.Folder);
+                    string receipt=Path.Combine(cacheDir,"base-"+mod.Number+".json");
+                    string recipe=new JavaScriptSerializer().Serialize(new {
+                        Version=1,Root=installRoot,Revision=coreStamp,Key=journalKey,Selections=mod.Selections
+                    });
+                    string localArchive = Path.Combine(dlDir, fileName);
+
+                    // A manually selected file may no longer be available after
+                    // restart. An explicit replacement must still be checked.
+                    if(!File.Exists(localArchive) && !SelectedFiles.ContainsKey(fileName) &&
+                        !downloadCache.ContainsKey(identity) && BaseReceipt.Matches(receipt,modFolder,recipe,null,token))
                     {
                         Interlocked.Increment(ref skippedCount);
-                        result = "Already present";
+                        result="Verified base";
                         journal.Set(journalKey,"Installed");
                         return;
                     }
-
-                    string localArchive = Path.Combine(dlDir, fileName);
-
                     var sourceLock=locks.GetOrAdd(identity,key=>new SemaphoreSlim(1,1));
                     await sourceLock.WaitAsync(token).ConfigureAwait(false);
                     try
@@ -680,6 +648,14 @@ sealed class LiveInstaller
                     if(!String.IsNullOrEmpty(mod.Md5))
                         Guard.Require(Guard.Md5Digest(archiveToUse,token).Equals(mod.Md5,StringComparison.OrdinalIgnoreCase),"Checksum mismatch: "+fileName);
                     journal.Set(journalKey,String.IsNullOrEmpty(mod.Md5)?"Downloaded":"DownloadedVerified");
+                    string sha = Guard.Digest(archiveToUse, token);
+                    if(BaseReceipt.Matches(receipt,modFolder,recipe,sha,token))
+                    {
+                        Interlocked.Increment(ref skippedCount);
+                        result="Verified base";
+                        journal.Set(journalKey,"Installed");
+                        return;
+                    }
                     var kind = SevenZip.DetectKind(archiveToUse);
                     if (kind == ArchiveKind.Rar && !extractor.HasFullExtractor)
                     {
@@ -687,7 +663,6 @@ sealed class LiveInstaller
                         return;
                     }
 
-                    string sha = Guard.Digest(archiveToUse, token);
                     string staged=Path.Combine(gammaDir,".mod-"+Guid.NewGuid().ToString("N").Substring(0,10));
                     string tempMod = Path.Combine(workDir, "m-" + mod.Number + "-" + Guid.NewGuid().ToString("N").Substring(0, 6));
                     try
@@ -696,19 +671,7 @@ sealed class LiveInstaller
                         extractor.Extract(archiveToUse, sha, tempMod, 15L * 1024 * 1024 * 1024, token);
                         ExtractModSelections(tempMod, staged, mod, token);
                         var prepared=Guard.Child(staged,mod.Folder);
-                        if (Directory.Exists(modFolder))
-                        {
-                            // Keep core overlays and user edits. Only fill missing files.
-                            foreach(var file in SevenZip.Files(prepared).OrderBy(f=>Path.GetFileName(f)=="meta.ini"?1:0))
-                            {
-                                token.ThrowIfCancellationRequested();
-                                var target=Guard.Child(modFolder,file.Substring(prepared.Length+1));
-                                if(File.Exists(target)) continue;
-                                Directory.CreateDirectory(Path.GetDirectoryName(target));
-                                File.Copy(file,target);
-                            }
-                        }
-                        else Directory.Move(prepared,modFolder);
+                        BaseReceipt.Publish(receipt,prepared,modFolder,recipe,sha,token);
                         Interlocked.Increment(ref installedCount);
                         result = "Installed";
                         journal.Set(journalKey,"Installed");
@@ -771,50 +734,98 @@ sealed class LiveInstaller
         }
         string oldPending=Path.Combine(cacheDir,"pending-downloads.txt");
         if(File.Exists(oldPending)) { Guard.Plain(oldPending); File.Delete(oldPending); }
-        var missing=LiveSupport.MissingEnabled(modlistTxt,modsDir);
-        if(missing.Length!=0)
+        // Replay after every completed base pass. A legacy presence checkpoint
+        // cannot tell whether a rebuilt base has displaced a previous overlay.
+        var stage=Path.Combine(workDir,"c-"+Guid.NewGuid().ToString("N").Substring(0,8));
+        var patches=new List<string>();
+        try
         {
-            Guard.AtomicWriteAllText(Path.Combine(cacheDir,"missing-mods.txt"),String.Join(Environment.NewLine,missing));
-            outcome.Summary=missing.Length+" enabled mods missing. See missing-mods.txt in the cache. First missing mod: "+missing[0];
-            return outcome;
-        }
+            // Special content first. Preserve the previous relative order of the
+            // two definition repositories until verified against a clean install.
+            foreach(var repo in new[]{SpecialRepos.GammaLargeFilesV2,SpecialRepos.TeivazGunslinger,
+                                      SpecialRepos.StalkerGamma,SpecialRepos.GammaSetup})
+            {
+                token.ThrowIfCancellationRequested();
+                var zip=coreArchives[repo];
+                var output=Path.Combine(stage,"r");
+                progress(new LiveProgressEvent { StepIndex=5,Title="Applying "+repo.Repo,Detail="Merging GAMMA files…",Percent=-1 });
+                extractor.Extract(zip,Guard.Digest(zip,token),output,new ArchiveOptions {
+                    ExpandedBudget=30L*1024*1024*1024, StripSingleTopLevel=true,
+                    ExpectedTopLevel=repo.ArchivePrefix+"-"+repo.CommitSha,
+                    ProjectPath=name=>LiveSupport.Project(repo,name)
+                },token);
+                if(repo==SpecialRepos.GammaLargeFilesV2)
+                    SpecialRepos.OverlayDirectory(output,modsDir,true,true,token);
+                else if(repo==SpecialRepos.TeivazGunslinger)
+                {
+                    var guns=mods.Single(m=>m.Number==312 && m.Name=="Gunslinger Guns for Anomaly");
+                    LiveSupport.ApplyGuns(output,Guard.Child(modsDir,guns.Folder),token);
+                }
+                else
+                {
+                    CopyDirectory(Path.Combine(output,"m"),modsDir,true,token);
+                    var patch=Path.Combine(stage,"p"+patches.Count);
+                    Directory.Move(Path.Combine(output,"p"),patch);
+                    patches.Add(patch);
+                }
+                Directory.Delete(output,true);
+            }
 
-        // Step 5: Configure user.ltx + portable Mod Organizer 2 profile
-        progress(new LiveProgressEvent { StepIndex = 5, Title = "Configuring Mod Organizer 2", Detail = "Writing portable profile and settings…", Percent = 95 });
-        string userLtxPath = Path.Combine(anomalyDir, "appdata", "user.ltx");
-        Directory.CreateDirectory(Path.GetDirectoryName(userLtxPath));
-        if (!File.Exists(userLtxPath)) Guard.AtomicWriteAllText(userLtxPath,defaultUserLtx);
+            var missing=LiveSupport.MissingEnabled(modlistTxt,modsDir);
+            var missingPath=Path.Combine(cacheDir,"missing-mods.txt");
+            if(missing.Length!=0)
+            {
+                Guard.AtomicWriteAllText(missingPath,String.Join(Environment.NewLine,missing));
+                outcome.Summary=missing.Length+" enabled mods missing. See missing-mods.txt in the cache. First missing mod: "+missing[0];
+                return outcome;
+            }
 
-        string profileDir = Path.Combine(gammaDir, "profiles", "G.A.M.M.A");
-        Directory.CreateDirectory(profileDir);
-        foreach (string name in Catalog.Profile(modlistTxt))
-        {
-            if (name.EndsWith("_separator", StringComparison.OrdinalIgnoreCase))
-                Directory.CreateDirectory(Guard.Child(modsDir, name));
-        }
-        string profileFile=Path.Combine(profileDir,"modlist.txt");
-        if (File.Exists(profileFile) && File.ReadAllText(profileFile)!=modlistTxt)
-            throw new IOException("A customized MO2 profile already exists. It has been preserved. Use a fresh folder for a new installation.");
-        if(!File.Exists(profileFile)) Guard.AtomicWriteAllText(profileFile,modlistTxt);
-        if (!File.Exists(Path.Combine(profileDir,"settings.txt"))) File.WriteAllText(Path.Combine(profileDir, "settings.txt"), "[General]\r\nLocalSaves=false\r\nLocalSettings=true\r\nAutomaticArchiveInvalidation=false\r\n");
-        File.WriteAllText(Path.Combine(gammaDir, "portable.txt"), "");
-        string bin = anomalyDir.Replace('\\', '/') + "/bin";
-        string ini=Path.Combine(gammaDir,"ModOrganizer.ini");
-        if(File.Exists(ini))
-        {
-            var backup=Directory.CreateDirectory(Path.Combine(cacheDir,"backups")).FullName;
-            File.Copy(ini,Path.Combine(backup,"ModOrganizer-"+Guid.NewGuid().ToString("N")+".ini"));
-        }
-        File.WriteAllLines(ini, new[]
-        {
-            "[General]", "gameName=STALKER Anomaly", "gamePath=" + Profile.GamePath(anomalyDir),
-            "selected_profile=@ByteArray(G.A.M.M.A)", "first_start=false", "version=" + Catalog.Mo2Version,
-            "[customExecutables]", "size=1", @"1\title=Anomaly (DX11)",
-            "1\\binary=\"" + bin + "/AnomalyDX11.exe\"", "1\\workingDirectory=\"" + bin + "\"",
-            @"1\arguments=", @"1\hide=false", "[Settings]", "MainWindow_executablesListBox_index=0"
-        });
+            if(File.Exists(missingPath)) { Guard.Plain(missingPath); File.Delete(missingPath); }
 
+            // Step 5: Configure user.ltx + portable Mod Organizer 2 profile
+            progress(new LiveProgressEvent { StepIndex = 5, Title = "Configuring Mod Organizer 2", Detail = "Writing portable profile and settings…", Percent = 95 });
+            token.ThrowIfCancellationRequested();
+            string userLtxPath = Path.Combine(anomalyDir, "appdata", "user.ltx");
+            Directory.CreateDirectory(Path.GetDirectoryName(userLtxPath));
+            if (!File.Exists(userLtxPath)) Guard.AtomicWriteAllText(userLtxPath,defaultUserLtx);
+
+            string profileDir = Path.Combine(gammaDir, "profiles", "G.A.M.M.A");
+            Directory.CreateDirectory(profileDir);
+            foreach (string name in profileNames)
+            {
+                if (name.EndsWith("_separator", StringComparison.OrdinalIgnoreCase))
+                    Directory.CreateDirectory(Guard.Child(modsDir, name));
+            }
+            string profileFile=Path.Combine(profileDir,"modlist.txt");
+            if (File.Exists(profileFile) && File.ReadAllText(profileFile)!=modlistTxt)
+                throw new IOException("A customized MO2 profile already exists. It has been preserved. Use a fresh folder for a new installation.");
+            if(!File.Exists(profileFile)) Guard.AtomicWriteAllText(profileFile,modlistTxt);
+            if (!File.Exists(Path.Combine(profileDir,"settings.txt"))) File.WriteAllText(Path.Combine(profileDir, "settings.txt"), "[General]\r\nLocalSaves=false\r\nLocalSettings=true\r\nAutomaticArchiveInvalidation=false\r\n");
+            File.WriteAllText(Path.Combine(gammaDir, "portable.txt"), "");
+            string bin = anomalyDir.Replace('\\', '/') + "/bin";
+            string ini=Path.Combine(gammaDir,"ModOrganizer.ini");
+            if(File.Exists(ini))
+            {
+                var backup=Directory.CreateDirectory(Path.Combine(cacheDir,"backups")).FullName;
+                File.Copy(ini,Path.Combine(backup,"ModOrganizer-"+Guid.NewGuid().ToString("N")+".ini"));
+            }
+            File.WriteAllLines(ini, new[]
+            {
+                "[General]", "gameName=STALKER Anomaly", "gamePath=" + Profile.GamePath(anomalyDir),
+                "selected_profile=@ByteArray(G.A.M.M.A)", "first_start=false", "version=" + Catalog.Mo2Version,
+                "[customExecutables]", "size=1", @"1\title=Anomaly (DX11)",
+                "1\\binary=\"" + bin + "/AnomalyDX11.exe\"", "1\\workingDirectory=\"" + bin + "\"",
+                @"1\arguments=", @"1\hide=false", "[Settings]", "MainWindow_executablesListBox_index=0"
+            });
+
+            foreach(var patch in patches) CopyDirectory(patch,anomalyDir,true,token);
+        }
+        finally
+        {
+            if(Directory.Exists(stage)) Directory.Delete(stage,true);
+        }
         Guard.Require(File.Exists(Path.Combine(gammaDir,"ModOrganizer.exe")) && File.Exists(Path.Combine(anomalyDir,"bin","AnomalyDX11.exe")),"Missing MO2 or DX11 executable.");
+        token.ThrowIfCancellationRequested();
         Guard.AtomicWriteAllText(Path.Combine(installRoot, "install-live.json"),
             new JavaScriptSerializer().Serialize(new
             {
