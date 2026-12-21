@@ -515,9 +515,10 @@ sealed class LiveInstaller
         }
         string modlistTxt=metadata[Catalog.Order], defaultUserLtx=metadata[Catalog.Defaults];
         var mods=LiveSupport.Resolve(metadata[Catalog.Maker],apiTsv);
+        int bundled=OfficialDownloads.FillMissing(mods,Catalog.Hashes[Catalog.Maker]);
         string browserDownloads=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),"Downloads");
         progress(new LiveProgressEvent {StepIndex=3,Title="Archive identity check",
-            Detail=mods.Count(m=>!String.IsNullOrEmpty(m.Md5))+" entries have published compatibility checksums.",Percent=-1});
+            Detail=mods.Count(m=>!String.IsNullOrEmpty(m.Md5))+" entries have checksums. "+bundled+" from bundled v920 data.",Percent=-1});
         var coreRepos = new[] { SpecialRepos.StalkerGamma, SpecialRepos.GammaSetup, SpecialRepos.GammaLargeFilesV2, SpecialRepos.TeivazGunslinger };
         string coreStamp = String.Join("|",coreRepos.Select(r=>r.CommitSha)) + "|" + Catalog.Hashes[Catalog.Maker];
         var profileNames=Catalog.Profile(modlistTxt);

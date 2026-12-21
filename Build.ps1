@@ -28,7 +28,7 @@ try {
   $tests = (Get-ChildItem tests/*.cs | Sort-Object Name).FullName
   $options=@('/target:exe','/main:Offline','/define:WINDOWS_SMOKE','Smoke.cs') + $tests + @('/out:Offline.exe')
  }
- dotnet $compiler /nologo /nostdlib /deterministic /resource:7zr.exe,7zr.exe @embedded @options /platform:x64 /optimize @refs GammaSetup.cs @sources
+ dotnet $compiler /nologo /nostdlib /deterministic /resource:7zr.exe,7zr.exe /resource:data/moddb-v920.tsv,moddb-v920.tsv @embedded @options /platform:x64 /optimize @refs GammaSetup.cs @sources
  if($LASTEXITCODE){throw 'Build failed'}
 } finally {Pop-Location}
 

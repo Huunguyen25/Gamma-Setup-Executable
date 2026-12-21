@@ -467,9 +467,43 @@ class Wizard : SetupView
         ButtonAt(body, "Export logs", 470, 196, 220, 40, () => ExportLogs());
 
         Put(body, offline, 4, 252, 260, 30);
+        ButtonAt(body,"Compare downloads",270,248,192,36,async ()=>{
+            try { await CompareDownloads(); }
+            catch(Exception ex) { Info(ex.Message); }
+        });
         ButtonAt(body, "Open 7-Zip download", 470, 248, 220, 36, () => Process.Start(new ProcessStartInfo("https://www.7-zip.org/") { UseShellExecute = true }));
         if (target != null)
             LabelAt(body, "Install folder: " + target + "\r\nCache folder: " + ActiveCacheDir(target), 2, 298, 686, 44, 9, Muted);
+    }
+
+    async Task CompareDownloads()
+    {
+        if(stop!=null) return;
+        string selected;
+        using(var picker=new FolderBrowserDialog {Description="Choose the official GAMMA folder. This reads local archives to compare checksums and makes no changes.",ShowNewFolderButton=false})
+        {
+            if(picker.ShowDialog(this)!=DialogResult.OK) return;
+            selected=picker.SelectedPath;
+        }
+        StartPage(2,"CHECK","Comparing official downloads","Checking…");
+        next.Enabled=false;
+        var status=LabelAt(body,"Reading local archive names…",3,75,680,85,11,Mint);
+        LabelAt(body,"This may read several gigabytes. No files are changed or uploaded.",3,165,680,66,10,Muted);
+        stop=new CancellationTokenSource();
+        var token=stop.Token;
+        IProgress<string> progress=new Progress<string>(s=>{if(!status.IsDisposed) status.Text=s;});
+        try
+        {
+            var result=await Task.Run(()=>OfficialDownloads.Compare(selected,token,progress.Report),token);
+            token.ThrowIfCancellationRequested();
+            StartPage(3,"RESULTS","Official downloads compared","Back to setup");
+            LabelAt(body,"ModDB archives only. Select and copy the report below to share it.",3,49,680,36,10,Muted);
+            Put(body,new TextBox { Multiline=true,ReadOnly=true,ScrollBars=ScrollBars.Both,WordWrap=false,
+                BackColor=Card,ForeColor=Color.White,Text=result },3,87,684,255);
+        }
+        catch(OperationCanceledException) { MaintenancePage(); }
+        catch { MaintenancePage(); throw; }
+        finally { stop.Dispose(); stop=null; }
     }
 
     void PreviewAndRepair()

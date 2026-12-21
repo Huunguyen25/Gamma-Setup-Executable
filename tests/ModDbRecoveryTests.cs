@@ -151,6 +151,30 @@ static class ModDbRecoveryTests
         Check(new LiveResumeJournal(checkpoint,root,"other").Get("b")==null,"changed revision ignores checkpoint");
 
         TestTransfer(root);
+        TestOfficialDownloads(root);
+    }
+
+    static void TestOfficialDownloads(string root)
+    {
+        var records=OfficialDownloads.Entries.ToArray();
+        Check(records.Length==384 && records.Select(r=>r.Md5).Distinct().Count()==384,"384 distinct official ModDB archive identities");
+        var body=new Mod { Source="https://www.moddb.com/addons/start/233156" };
+        var theme=new Mod { Source=Catalog.GammaLargeFilesPlaceholderUrl };
+        var live=new Mod { Source=body.Source,Archive="new.zip",Md5=new string('a',32) };
+        var mods=new[]{body,theme,live};
+        Check(OfficialDownloads.FillMissing(mods,"different")==0,"no fallback on another maker revision");
+        Check(OfficialDownloads.FillMissing(mods,Catalog.Hashes[Catalog.Maker])==2 &&
+            body.Archive=="swm_visible_body.12.zip" && theme.Archive=="Groks_main_menu_theme.zip" &&
+            live.Archive=="new.zip" && live.Md5==new string('a',32),"offline identities cover theme and #236 without overriding live data");
+        var gamma=Directory.CreateDirectory(Path.Combine(root,"compare","GAMMA")).FullName;
+        var downloads=Directory.CreateDirectory(Path.Combine(gamma,"downloads")).FullName;
+        var installer=Directory.CreateDirectory(Path.Combine(gamma,".Grok's Modpack Installer")).FullName;
+        File.WriteAllText(Path.Combine(installer,"mods.txt"),body.Source+"\n"+First+"?token=private");
+        File.WriteAllText(Path.Combine(downloads,body.Archive),"invalid");
+        var report=OfficialDownloads.Compare(gamma,None,s=>{});
+        Check(report.Contains("Start pages 1") && report.Contains("Mirror links 1") && !report.Contains("private") &&
+            report.Contains("Unverified   "+body.Archive) && report.Contains("Missing   "+theme.Archive) &&
+            Directory.GetFiles(downloads).Length==1,"read-only comparison distinguishes missing and invalid archives without leaking links");
     }
 
     sealed class Handler : HttpMessageHandler
