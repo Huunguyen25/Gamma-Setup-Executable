@@ -29,6 +29,7 @@ sealed class ManualDownloadItem
     public string Reason;
     public string ExpectedMd5;
     public bool Deferred;
+    public bool BlockedRequest;
 }
 
 sealed class LiveInstallOutcome
@@ -555,6 +556,10 @@ sealed class LiveInstaller
         // Snapshot only known archive folders. Browser Downloads retains its cheap name-based lookup.
         var localImports = new Lazy<ArchiveImportIndex>(()=>new ArchiveImportIndex(
             ArchiveImportIndex.Folders(installRoot,cacheDir,importFolder),token));
+        var nestedDownloads=ArchiveImportIndex.LegacyDownloads(installRoot);
+        if(nestedDownloads!=null)
+            progress(new LiveProgressEvent {StepIndex=4,Title="Found existing GAMMA downloads",
+                Detail="Checking published checksums against "+nestedDownloads,Percent=-1});
         var conflicts = realMods.Where(m=>archiveNames[m.Number]!=ArchiveName(m)).ToList();
         if (conflicts.Count>0)
             progress(new LiveProgressEvent { StepIndex=4,Title="Archive mapping audit",Detail=conflicts.Count+" entries have conflicting archive identities; using isolated cache names.",Percent=-1 });
@@ -630,7 +635,13 @@ sealed class LiveInstaller
                             string manual=LiveSupport.FindImportedArchive(importFolder,ArchiveName(mod),mod.Source,mod.Md5,token)
                                 ?? LiveSupport.FindImportedArchive(browserDownloads,ArchiveName(mod),mod.Source,mod.Md5,token)
                                 ?? localImports.Value.Find(ArchiveName(mod),mod.Md5,token);
-                            if(manual!=null) { localArchive=manual; cached=true; }
+                            if(manual!=null)
+                            {
+                                localArchive=manual;
+                                cached=true;
+                                progress(new LiveProgressEvent {StepIndex=4,Title="Matched local archive",
+                                    Detail=mod.Name+" — "+Path.GetFileName(manual),Percent=-1});
+                            }
                         }
                         if (!cached)
                         {
@@ -640,7 +651,8 @@ sealed class LiveInstaller
                             {
                                 if (isModDb && provider.Paused)
                                 {
-                                    fail("ModDB temporarily paused: " + provider.Reason + ". Retry later; existing archives can still be used.",true,false);
+                                    fail("No request sent for this mod. ModDB paused: " + provider.Reason +
+                                        (String.IsNullOrEmpty(mod.Md5) ? ". No published checksum for automatic import." : ". No matching local archive found."),true,false);
                                     return;
                                 }
                                 journal.Set(journalKey,"Downloading");
@@ -666,6 +678,7 @@ sealed class LiveInstaller
                                 bool restricted=isModDb && status!=null &&
                                     (status.Kind==DownloadFailureKind.RateLimited || status.Kind==DownloadFailureKind.Challenge || status.RetryAfter.HasValue);
                                 fail(reason,restricted,(!isModDb || !provider.Paused) && ModDbDownloadService.IsTransient(ex));
+                                if(isModDb && provider.Paused) manualQueue[mod.Number].BlockedRequest=true;
                                 return;
                             }
                             finally { if(isModDb) modDbGate.Release(); }
@@ -756,7 +769,7 @@ sealed class LiveInstaller
         token.ThrowIfCancellationRequested();
         outcome.InstalledMods=installedCount;
         outcome.SkippedMods=skippedCount;
-        outcome.ManualDownloads.AddRange(manualQueue.Values.OrderBy(m=>m.Deferred).ThenBy(m=>m.Name));
+        outcome.ManualDownloads.AddRange(manualQueue.Values.OrderByDescending(m=>m.BlockedRequest).ThenBy(m=>m.Deferred).ThenBy(m=>m.Name));
         if(journal.Warning!=null) outcome.Warnings.Add(journal.Warning);
         if (manualQueue.Count>0)
         {

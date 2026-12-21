@@ -112,6 +112,10 @@ sealed class LiveFlowTests : HttpMessageHandler
             addon+"\t0\t- Rex1534\tRe-sound for BAS snipers and pistols\n"+
             String.Concat(Enumerable.Repeat("Group\n",206))+
             Catalog.GammaLargeFilesPlaceholderUrl+"\t0\t- Team\tGunslinger Guns for Anomaly\n";
+        const string bodyRow="https://www.moddb.com/addons/start/233156\tswm_visible_body\t- Wang_Laoshi & SWM Team\t1st Person Visible Body Ported from SWM";
+        if(simulateCooldown)
+            maker=maker.Replace(String.Concat(Enumerable.Repeat("Group\n",206)),
+                String.Concat(Enumerable.Repeat("Group\n",130))+bodyRow+"\n"+String.Concat(Enumerable.Repeat("Group\n",75)));
         Bind(Catalog.Maker,maker);
         Bind(Catalog.Order,"+2- Test - Dev\n"+String.Concat(Enumerable.Range(1,4).Select(n=>"+"+(n+2)+"- Blocked "+n+" - Dev\n"))+
             "+"+sound+"\n+312- Gunslinger Guns for Anomaly - Team\n");
@@ -123,7 +127,11 @@ sealed class LiveFlowTests : HttpMessageHandler
             var saved=Path.Combine(source,"renamed.zip");
             File.WriteAllBytes(saved,Zip("gamedata/local.txt"));
             string row="https://www.moddb.com/addons/start/1\t0\t- Dev\tBlocked 1";
-            bodies[ApiCatalog.Endpoint]=Encoding.UTF8.GetBytes(row+"\t\tlocal.zip "+Guard.Md5Digest(saved,CancellationToken.None));
+            var nested=Directory.CreateDirectory(Path.Combine(root,"STALKER","GAMMA","downloads")).FullName;
+            var bodyFile=Path.Combine(nested,"swm_visible_body.12.zip");
+            File.WriteAllBytes(bodyFile,Zip("swm_visible_body/gamedata/body.txt"));
+            bodies[ApiCatalog.Endpoint]=Encoding.UTF8.GetBytes(row+"\t\tlocal.zip "+Guard.Md5Digest(saved,CancellationToken.None)+
+                "\n"+bodyRow+"\t\tswm_visible_body.12.zip "+Guard.Md5Digest(bodyFile,CancellationToken.None));
             File.WriteAllText(Path.Combine(cache,"import-folder.txt"),Path.Combine(root,"official"));
         }
         foreach(var repo in new[]{SpecialRepos.StalkerGamma,SpecialRepos.GammaSetup,SpecialRepos.GammaLargeFilesV2,SpecialRepos.TeivazGunslinger})
@@ -167,6 +175,11 @@ sealed class LiveFlowTests : HttpMessageHandler
             {
                 Check(File.Exists(Guard.Child(root,"GAMMA/mods/3- Blocked 1 - Dev/gamedata/local.txt")),
                     "reuse official archive by checksum before network acquisition");
+                Check(File.Exists(Guard.Child(root,"GAMMA/mods/236- 1st Person Visible Body Ported from SWM - Wang_Laoshi & SWM Team/gamedata/body.txt")) &&
+                    File.Exists(Guard.Child(root,"STALKER/GAMMA/downloads/swm_visible_body.12.zip")),
+                    "legacy root reuses #236 in nested official downloads and preserves source");
+                Check(paused.ManualDownloads.First().BlockedRequest &&
+                    paused.ManualDownloads.Count(m=>m.BlockedRequest)==1,"blocked request appears before alphabetically sorted deferred rows");
                 Check(events.Any(e=>e.Title=="ModDB cooldown") && modDbRequests==2,
                     "429 automatically resumes once and stops on browser verification");
                 Check(paused.BrowserVerification && !paused.Succeeded && paused.ManualCount==5 &&

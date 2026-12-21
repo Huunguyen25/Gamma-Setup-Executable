@@ -608,7 +608,7 @@ class Wizard : SetupView
                     LabelAt(body,outcome.Summary,3,53,684,48,9,Muted);
                     var items=Put(body,new ComboBox { DropDownStyle=ComboBoxStyle.DropDownList },3,104,685,32);
                     var reason=LabelAt(body,"",3,151,683,80,10,Color.White);
-                    foreach(var item in outcome.ManualDownloads) items.Items.Add((item.Deferred?"Deferred — ":"Failed — ")+item.Name+"   •   "+item.FileName);
+                    foreach(var item in outcome.ManualDownloads) items.Items.Add((item.BlockedRequest?"ModDB blocked — ":item.Deferred?"Deferred — ":"Failed — ")+item.Name+"   •   "+item.FileName);
                     Func<ManualDownloadItem> current=()=>outcome.ManualDownloads[items.SelectedIndex];
                     items.SelectedIndexChanged+=(o,e)=>{ if(items.SelectedIndex>=0) reason.Text=current().Reason+(String.IsNullOrEmpty(current().ExpectedMd5)?"":"\r\nMD5: "+current().ExpectedMd5); };
                     items.SelectedIndex=0;

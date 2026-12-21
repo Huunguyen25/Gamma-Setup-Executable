@@ -33,11 +33,33 @@ sealed class ArchiveImportIndex
         }
     }
 
+    // A legacy Advanced root can be the parent of a newer official install.
+    // Only consult the exact archive path, never the other installation's mods.
+    public static string LegacyDownloads(string root)
+    {
+        if(String.Equals(Path.GetFileName(root),LiveSupport.ParentFolder,StringComparison.OrdinalIgnoreCase)) return null;
+        try
+        {
+            var path=root;
+            foreach(var part in new[]{LiveSupport.ParentFolder,"GAMMA","downloads"})
+            {
+                path=Path.Combine(path,part);
+                if(!Directory.Exists(path)) return null;
+                Guard.Plain(path);
+            }
+            return path;
+        }
+        catch(Exception ex) when(ex is IOException || ex is UnauthorizedAccessException || ex is InvalidDataException)
+        { return null; }
+    }
+
     public static IEnumerable<string> Folders(string installRoot,string cacheDir,string selected)
     {
         yield return Path.Combine(cacheDir,"downloads");
         yield return Path.Combine(installRoot,"GAMMA","downloads");
         yield return Path.Combine(installRoot,".gamma-standard-cache");
+        var nested=LegacyDownloads(installRoot);
+        if(nested!=null) yield return nested;
         if(!String.IsNullOrWhiteSpace(selected))
         {
             yield return selected;
