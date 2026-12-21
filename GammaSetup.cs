@@ -108,7 +108,7 @@ class Wizard : SetupView
     readonly Label step;
     readonly List<string> recentLogs = new List<string>();
     readonly CheckBox legacy = new CheckBox { Text = "Resume older installation (use its original folder)", ForeColor = Color.White };
-    string root, archive;
+    string root, archive, importSource;
     readonly Dictionary<string,string> selectedFiles=new Dictionary<string,string>(StringComparer.OrdinalIgnoreCase);
     int page; // 0=Home, 1=Results, 2=Progress, 3=Maintenance
     bool showAdvanced;
@@ -251,6 +251,17 @@ class Wizard : SetupView
         selectedFiles.Clear();
         if(page==0) UpdatePath();
     }
+    bool ChooseImport()
+    {
+        using(var dialog=new FolderBrowserDialog {Description="Choose an existing STALKER, GAMMA or downloads folder. Setup reads matching archives without changing the original installation."})
+        {
+            if(dialog.ShowDialog(this)!=DialogResult.OK) return false;
+            Guard.Plain(dialog.SelectedPath);
+            importSource=dialog.SelectedPath;
+            return true;
+        }
+    }
+
     void LocationPage()
     {
         body.SuspendLayout();
@@ -277,6 +288,10 @@ class Wizard : SetupView
             });
             play=ButtonAt(body,"Play G.A.M.M.A.",152,269,180,32,()=>Mo2Launcher.LaunchPortable(ResolvePath()),true);
             play.Visible=false;
+            Button import=null;
+            import=ButtonAt(body,importSource==null?"Use GAMMA downloads…":"Change downloads source…",345,269,344,32,()=>{
+                if(ChooseImport()) import.Text="Using "+Path.GetFileName(importSource)+"  •  Change…";
+            });
             detectedHint=LabelAt(body,"",3,309,688,42,9,Muted);
             toolsPanel=Put(body,new BufferedPanel { BackColor=Color.FromArgb(26,32,33) },2,305,690,48);
             ButtonAt(toolsPanel,"Anomaly .7z…",6,6,114,36,()=>{
@@ -494,6 +509,12 @@ class Wizard : SetupView
 
     Task Advance()
     {
+        if(page==1 && next.Text=="Standard mode")
+        {
+            LocationPage();
+            SwitchMode();
+            return Task.CompletedTask;
+        }
         if (page == 1 && next.Text=="Try again") return RunLiveInstall();
         if (page == 1 || page == 3) { LocationPage(); return Task.CompletedTask; }
         if(LiveSupport.Complete(ResolvePath()))
@@ -511,6 +532,12 @@ class Wizard : SetupView
         path.Text=root;
         StandardSetup.RequireIndependentRoot(root);
         string cacheDir = Install.Validate(ActiveCacheDir(root));
+        if(importSource!=null)
+        {
+            Guard.Plain(importSource);
+            if(Directory.Exists(cacheDir)) Guard.Plain(cacheDir);
+            Guard.AtomicWriteAllText(Path.Combine(cacheDir,"import-folder.txt"),importSource);
+        }
         StartPage(2, "INSTALLING", "Setting up G.A.M.M.A.", "Working…");
         next.Enabled = false;
         var stepLbl = LabelAt(body, "Preparing…", 3, 62, 680, 32, 13, Color.White, true);
@@ -572,7 +599,8 @@ class Wizard : SetupView
             else
             {
                 Log("PAUSED: "+outcome.Summary);
-                StartPage(1, "PAUSED", "Setup needs attention", "Try again");
+                StartPage(1, "PAUSED", outcome.BrowserVerification?"ModDB requires browser verification":"Setup needs attention",
+                    outcome.BrowserVerification?"Standard mode":"Try again");
                 if(outcome.ManualCount==0)
                     LabelAt(body,outcome.Summary,3,65,680,190,11,Color.White);
                 else
@@ -591,30 +619,28 @@ class Wizard : SetupView
                             Process.Start(new ProcessStartInfo(direct.AbsoluteUri){UseShellExecute=true});
                         else Info("No supported source link is available for this item.");
                     });
-                    ButtonAt(body,"Choose archive…",184,236,185,40,()=>{
-                        var item=current();
-                        using(var dialog=new OpenFileDialog {Title=item.Name,Filter="Mod archives|*.7z;*.rar;*.zip|All files|*.*"})
+                    ButtonAt(body,"Choose archive…",184,236,185,40,async ()=>{
+                        try
                         {
-                            if(dialog.ShowDialog(this)!=DialogResult.OK) return;
-                            if(item.FileName==Catalog.BaseName) archive=dialog.FileName;
-                            else selectedFiles[item.FileName]=dialog.FileName;
-                            reason.Text="Selected "+dialog.SafeFileName+". Setup will check it on retry.";
-                        }
-                    },true);
-                    ButtonAt(body,"Import folder…",374,236,180,40,()=>{
-                        using(var dialog=new FolderBrowserDialog {Description="Choose an existing STALKER, GAMMA, or downloads folder. Renamed archives are matched by published checksums."})
-                        {
-                            if(dialog.ShowDialog(this)!=DialogResult.OK) return;
-                            try
+                            var item=current();
+                            using(var dialog=new OpenFileDialog {Title=item.Name,Filter="Mod archives|*.7z;*.rar;*.zip|All files|*.*"})
                             {
-                                Guard.Plain(dialog.SelectedPath);
-                                Guard.AtomicWriteAllText(Path.Combine(cacheDir,"import-folder.txt"),dialog.SelectedPath);
-                                reason.Text="Import folder selected. Resume to find matching archives (including renamed ones) without copying them.";
+                                if(dialog.ShowDialog(this)!=DialogResult.OK) return;
+                                if(item.FileName==Catalog.BaseName) archive=dialog.FileName;
+                                else selectedFiles[item.FileName]=dialog.FileName;
                             }
-                            catch(Exception ex) when(ex is IOException || ex is UnauthorizedAccessException || ex is InvalidDataException)
-                            { Info("Could not save import folder: "+ex.Message); }
+                            await RunLiveInstall();
                         }
-                    });
+                        catch(Exception ex) { Info(ex.Message); }
+                    },true);
+                    ButtonAt(body,"Import and resume…",374,236,180,40,async ()=>{
+                        try { if(ChooseImport()) await RunLiveInstall(); }
+                        catch(Exception ex) { Info(ex.Message); }
+                    },outcome.BrowserVerification);
+                    if(outcome.BrowserVerification)
+                        ButtonAt(body,"Retry",560,236,126,40,async ()=>{
+                            try { await RunLiveInstall(); } catch(Exception ex) { Info(ex.Message); }
+                        });
                 }
                 string folder=Path.Combine(cacheDir,"downloads");
                 ButtonAt(body,"Downloads",4,288,170,42,()=>Process.Start(new ProcessStartInfo(folder){UseShellExecute=true}));

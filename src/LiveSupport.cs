@@ -286,12 +286,14 @@ static class LiveSupport
 
 
 // Access is serialized by the caller. A single 429 or challenge, or three consecutive
-// provider failures, stops further remote requests until the user explicitly retries.
+// provider failures, stops remote requests. Only timed limits can reopen automatically.
 sealed class ModDbCircuit
 {
     int failures;
     DateTime nextRequestUtc;
     readonly string cooldownPath;
+    DateTime? retryUtc;
+    public bool Challenge {get;private set;}
     public ModDbCircuit(string cooldownPath=null)
     {
         this.cooldownPath=cooldownPath;
@@ -300,7 +302,31 @@ sealed class ModDbCircuit
         Guard.Plain(cooldownPath);
         string[] saved=File.ReadAllLines(cooldownPath);
         if(saved.Length>0 && DateTime.TryParse(saved[0],null,System.Globalization.DateTimeStyles.RoundtripKind,out until) && until.ToUniversalTime()>DateTime.UtcNow)
-        { Paused=true; Reason=(saved.Length>1 && saved[1]=="challenge"?"Cloudflare challenge; local cooldown until ":"Provider cooldown until ")+until.ToUniversalTime().ToString("u"); }
+        {
+            Paused=true;
+            Challenge=saved.Length>1 && saved[1]=="challenge";
+            // Legacy files do not reliably distinguish a challenge with Retry-After.
+            if(saved.Length>1 && saved[1]=="timed") retryUtc=until.ToUniversalTime();
+            Reason=(Challenge?"Browser verification required. Local cooldown until ":"Provider cooldown until ")+until.ToUniversalTime().ToString("u");
+        }
+    }
+    public async Task<bool> WaitForRetryAsync(Action<int> remaining,CancellationToken token)
+    {
+        if(!Paused || !retryUtc.HasValue || retryUtc.Value-DateTime.UtcNow>TimeSpan.FromMinutes(10)) return false;
+        while(true)
+        {
+            token.ThrowIfCancellationRequested();
+            var wait=retryUtc.Value-DateTime.UtcNow;
+            remaining((int)Math.Max(0,Math.Ceiling(wait.TotalSeconds)));
+            token.ThrowIfCancellationRequested();
+            if(wait<=TimeSpan.Zero) break;
+            await Task.Delay(wait>TimeSpan.FromSeconds(5)?TimeSpan.FromSeconds(5):wait,token).ConfigureAwait(false);
+        }
+        retryUtc=null;
+        Paused=false;
+        Reason=null;
+        failures=0;
+        return true;
     }
     public bool Paused {get;private set;}
     public string Reason {get;private set;}
@@ -319,10 +345,13 @@ sealed class ModDbCircuit
         {
             // Store the provider's cooldown across resume clicks. This is one small write per restriction.
             DateTime until=DateTime.UtcNow.Add(wait>TimeSpan.FromDays(365)?TimeSpan.FromDays(365):wait);
+            Challenge=failure.Kind==DownloadFailureKind.Challenge;
+            bool timed=!Challenge && (failure.Kind==DownloadFailureKind.RateLimited || failure.Kind==DownloadFailureKind.Transient);
+            retryUtc=timed ? (DateTime?)until : null;
             Paused=true; Reason=failure.Message+"; "+(failure.Kind==DownloadFailureKind.Challenge && !failure.RetryAfter.HasValue?"local cooldown until ":"retry after ")+until.ToString("u");
             if(!String.IsNullOrEmpty(cooldownPath))
             {
-                try { Guard.AtomicWriteAllText(cooldownPath,until.ToString("o")+(failure.Kind==DownloadFailureKind.Challenge && !failure.RetryAfter.HasValue?Environment.NewLine+"challenge":"")); }
+                try { Guard.AtomicWriteAllText(cooldownPath,until.ToString("o")+Environment.NewLine+(Challenge?"challenge":timed?"timed":"manual")); }
                 catch(IOException) { Reason+=" (could not save cooldown)"; }
                 catch(UnauthorizedAccessException) { Reason+=" (could not save cooldown)"; }
             }

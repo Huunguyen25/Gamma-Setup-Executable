@@ -76,9 +76,22 @@ static class ModDbRecoveryTests
             circuit.Block(ex);
             Check(ex.RetryAfter==TimeSpan.FromMinutes(5) && new ModDbCircuit(cooldown).Paused,"429 cooldown survives resume");
         }
+        var limit=new ModDbCircuit();
+        limit.Block(new SourceHttpException(429,"page",DownloadFailureKind.RateLimited,TimeSpan.FromHours(1)));
+        Check(!limit.WaitForRetryAsync(n=>{},None).GetAwaiter().GetResult() && limit.Paused,"long cooldown never retried early");
+        limit.Block(new SourceHttpException(429,"page",DownloadFailureKind.RateLimited,TimeSpan.FromMinutes(1)));
+        using(var stop=new CancellationTokenSource())
+        {
+            try { limit.WaitForRetryAsync(n=>stop.Cancel(),stop.Token).GetAwaiter().GetResult(); throw new Exception("Stop ignored"); }
+            catch(OperationCanceledException) { Check(limit.Paused,"Stop cancels cooldown without resetting it"); }
+        }
         string challengeCooldown=Path.Combine(root,"challenge-cooldown.txt");
         new ModDbCircuit(challengeCooldown).Block(new SourceHttpException(403,"page",DownloadFailureKind.Challenge));
         Check(new ModDbCircuit(challengeCooldown).Paused,"Cloudflare challenge cooldown survives resume");
+        new ModDbCircuit(challengeCooldown).Block(new SourceHttpException(403,"page",DownloadFailureKind.Challenge,TimeSpan.FromSeconds(10)));
+        var savedChallenge=new ModDbCircuit(challengeCooldown);
+        Check(savedChallenge.Challenge && !savedChallenge.WaitForRetryAsync(n=>{},None).GetAwaiter().GetResult(),
+            "saved browser challenge with Retry-After never auto-retries");
         File.WriteAllText(challengeCooldown,DateTime.UtcNow.AddMinutes(-1).ToString("o"));
         Check(!new ModDbCircuit(challengeCooldown).Paused,"expired challenge permits ordinary retry");
         string oldMark="https://github.com/andtheherois/Mark-Switch-10-GAMMA-ver./archive/refs/heads/main.zip";

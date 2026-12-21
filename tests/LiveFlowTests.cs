@@ -15,6 +15,7 @@ sealed class LiveFlowTests : HttpMessageHandler
     readonly Dictionary<string,byte[]> bodies = new Dictionary<string,byte[]>();
     int coreRequests;
     int modDbRequests;
+    bool simulateCooldown;
     const string addon = "https://github.com/sample/test/releases/download/v1/a.zip";
     const string sound="105- Re-sound for BAS snipers and pistols - Rex1534";
     const string texture = "76- Boomsticks and Sharpsticks - Mich/gamedata/textures/wpn/wpn_addon_crosshair_docter_dynamic.dds";
@@ -25,7 +26,22 @@ sealed class LiveFlowTests : HttpMessageHandler
         string url = req.RequestUri.AbsoluteUri;
         byte[] data;
         if(url.Contains("/archive/")) Interlocked.Increment(ref coreRequests);
-        if(req.RequestUri.Host=="www.moddb.com") Interlocked.Increment(ref modDbRequests);
+        if(req.RequestUri.Host=="www.moddb.com")
+        {
+            int request=Interlocked.Increment(ref modDbRequests);
+            if(simulateCooldown)
+            {
+                if(request==1)
+                {
+                    var limited=new HttpResponseMessage((HttpStatusCode)429);
+                    limited.Headers.RetryAfter=new System.Net.Http.Headers.RetryConditionHeaderValue(TimeSpan.FromSeconds(1));
+                    return Task.FromResult(limited);
+                }
+                var challenge=new HttpResponseMessage(HttpStatusCode.Forbidden);
+                challenge.Headers.TryAddWithoutValidation("cf-mitigated","challenge");
+                return Task.FromResult(challenge);
+            }
+        }
         if(!bodies.TryGetValue(url,out data))
             return Task.FromResult(new HttpResponseMessage(HttpStatusCode.Forbidden));
         return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK){Content=new ByteArrayContent(data)});
@@ -64,6 +80,8 @@ sealed class LiveFlowTests : HttpMessageHandler
         {
             var handler=new LiveFlowTests();
             handler.Test(root,tool);
+            var second=new LiveFlowTests {simulateCooldown=true};
+            second.Test(Directory.CreateDirectory(Path.Combine(root,"retry")).FullName,tool);
         }
         finally
         {
@@ -99,6 +117,15 @@ sealed class LiveFlowTests : HttpMessageHandler
             "+"+sound+"\n+312- Gunslinger Guns for Anomaly - Team\n");
         Bind(Catalog.Defaults,"default_controls\n");
         bodies[ApiCatalog.Endpoint]=Encoding.UTF8.GetBytes("<html>unexpected</html>");
+        if(simulateCooldown)
+        {
+            var source=Directory.CreateDirectory(Path.Combine(root,"official","GAMMA","downloads")).FullName;
+            var saved=Path.Combine(source,"renamed.zip");
+            File.WriteAllBytes(saved,Zip("gamedata/local.txt"));
+            string row="https://www.moddb.com/addons/start/1\t0\t- Dev\tBlocked 1";
+            bodies[ApiCatalog.Endpoint]=Encoding.UTF8.GetBytes(row+"\t\tlocal.zip "+Guard.Md5Digest(saved,CancellationToken.None));
+            File.WriteAllText(Path.Combine(cache,"import-folder.txt"),Path.Combine(root,"official"));
+        }
         foreach(var repo in new[]{SpecialRepos.StalkerGamma,SpecialRepos.GammaSetup,SpecialRepos.GammaLargeFilesV2,SpecialRepos.TeivazGunslinger})
         {
             string top=repo.ArchivePrefix+"-"+repo.CommitSha+"/";
@@ -136,6 +163,16 @@ sealed class LiveFlowTests : HttpMessageHandler
             Check(File.ReadAllText(Path.Combine(seeded,"meta.ini"))=="legacy" &&
                 !File.Exists(Path.Combine(seeded,"payload.txt")),"failed receipt write restores the original folder");
             var paused=run();
+            if(simulateCooldown)
+            {
+                Check(File.Exists(Guard.Child(root,"GAMMA/mods/3- Blocked 1 - Dev/gamedata/local.txt")),
+                    "reuse official archive by checksum before network acquisition");
+                Check(events.Any(e=>e.Title=="ModDB cooldown") && modDbRequests==2,
+                    "429 automatically resumes once and stops on browser verification");
+                Check(paused.BrowserVerification && !paused.Succeeded && paused.ManualCount==5 &&
+                    paused.ManualDownloads.Count(m=>m.Deferred)==3,"deferred queue keeps challenge separate from individual failures");
+                return;
+            }
             Check(!File.Exists(Guard.Child(root,"GAMMA/mods/"+camp)),"pending bases defer final overlays");
             Check(paused.ManualDownloads.Any(m=>m.Name.StartsWith("Re-sound")),"#105 overlay-only tree still requires its archive");
             Check(paused.ManualCount==6 && !paused.Succeeded && !LiveSupport.Complete(root),"blocked downloads never signal success");

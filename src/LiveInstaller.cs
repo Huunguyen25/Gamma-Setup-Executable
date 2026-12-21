@@ -35,6 +35,7 @@ sealed class LiveInstallOutcome
 {
     public bool Succeeded;
     public bool MissingFullSevenZip;
+    public bool BrowserVerification;
     public string InstallRoot;
     public string Summary;
     public int InstalledMods;
@@ -376,7 +377,19 @@ sealed class LiveInstaller
         var extractor = new SevenZip(sevenZrPath);
         var outcome = new LiveInstallOutcome { InstallRoot = installRoot };
         var provider = new ModDbCircuit(Path.Combine(cacheDir,"moddb-cooldown.txt"));
+        Func<int,Task<bool>> waitForModDb=step=>provider.WaitForRetryAsync(seconds=>progress(new LiveProgressEvent {
+            StepIndex=step,Title="ModDB cooldown",Percent=-1,
+            Detail=seconds>0 ? "Continuing automatically in "+seconds+" seconds. Stop keeps your downloads." : "Resuming pending downloads…"
+        }),token);
         var mirrorPreferences = new MirrorPreferences((url,ct)=>FetchStringAsync(url,ct,true));
+
+        string importFolder=null;
+        string importPreference=Path.Combine(cacheDir,"import-folder.txt");
+        if(File.Exists(importPreference))
+        {
+            try { Guard.Plain(importPreference); importFolder=File.ReadAllText(importPreference).Trim(); }
+            catch(Exception ex) when(ex is IOException || ex is UnauthorizedAccessException || ex is InvalidDataException) { }
+        }
 
         // Step 1: Anomaly 1.5.3
         progress(new LiveProgressEvent { StepIndex = 1, Title = "Checking Anomaly 1.5.3", Detail = "Looking for a local copy or downloading from ModDB…", Percent = -1 });
@@ -390,12 +403,35 @@ sealed class LiveInstaller
                 progress(new LiveProgressEvent { StepIndex = 1, Title = "Verifying Anomaly 1.5.3", Detail = Path.GetFileName(anomalyArchive), Percent = -1 });
                 haveValidAnomaly = Guard.Digest(anomalyArchive, token).Equals(Catalog.BaseHash, StringComparison.OrdinalIgnoreCase);
             }
+            if(!haveValidAnomaly && !String.IsNullOrWhiteSpace(importFolder))
+            {
+                foreach(var folder in ArchiveImportIndex.Folders(installRoot,cacheDir,importFolder))
+                {
+                    token.ThrowIfCancellationRequested();
+                    if(!Directory.Exists(folder)) continue;
+                    Guard.Plain(folder);
+                    var candidate=new[]{Catalog.BaseName,"Anomaly-1.5.3-Full.7z"}
+                        .Select(name=>Path.Combine(folder,name))
+                        .FirstOrDefault(file=>File.Exists(file) && file!=anomalyArchive &&
+                            Guard.Digest(file,token).Equals(Catalog.BaseHash,StringComparison.OrdinalIgnoreCase));
+                    if(candidate==null) continue;
+                    anomalyArchive=candidate;
+                    haveValidAnomaly=true;
+                    break;
+                }
+            }
             if (!haveValidAnomaly)
             {
                 string failure=null;
-                if(provider.Paused) failure=provider.Reason;
-                else
+                bool waited=false;
+                while(!haveValidAnomaly)
                 {
+                    if(provider.Paused)
+                    {
+                        if(waited || !await waitForModDb(1).ConfigureAwait(false)) { failure=provider.Reason; break; }
+                        waited=true;
+                    }
+
                     try
                     {
                         anomalyArchive=Path.Combine(dlDir,Catalog.BaseName);
@@ -411,10 +447,12 @@ sealed class LiveInstaller
                         var status=ex as SourceHttpException;
                         if(status!=null && (status.Kind==DownloadFailureKind.RateLimited || status.Kind==DownloadFailureKind.Challenge || status.RetryAfter.HasValue))
                             provider.Block(status);
+                        if(!provider.Paused) break;
                     }
                 }
                 if (!haveValidAnomaly)
                 {
+                    outcome.BrowserVerification=provider.Challenge;
                     outcome.ManualDownloads.Add(new ManualDownloadItem
                     {
                         Name = "S.T.A.L.K.E.R. Anomaly 1.5.3",
@@ -476,13 +514,6 @@ sealed class LiveInstaller
         }
         string modlistTxt=metadata[Catalog.Order], defaultUserLtx=metadata[Catalog.Defaults];
         var mods=LiveSupport.Resolve(metadata[Catalog.Maker],apiTsv);
-        string importFolder=null;
-        string importPreference=Path.Combine(cacheDir,"import-folder.txt");
-        if(File.Exists(importPreference))
-        {
-            try { Guard.Plain(importPreference); importFolder=File.ReadAllText(importPreference).Trim(); }
-            catch(Exception ex) when(ex is IOException || ex is UnauthorizedAccessException || ex is InvalidDataException) { }
-        }
         string browserDownloads=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),"Downloads");
         progress(new LiveProgressEvent {StepIndex=3,Title="Archive identity check",
             Detail=mods.Count(m=>!String.IsNullOrEmpty(m.Md5))+" entries have published compatibility checksums.",Percent=-1});
@@ -704,6 +735,12 @@ sealed class LiveInstaller
             try
             {
                 await Task.WhenAll(realMods.Select(m=>process(m,false))).ConfigureAwait(false);
+                // Finish local and GitHub work before waiting. Revisit only the
+                // blocked requests, once, after the provider's deadline.
+                var deferred=realMods.Where(m=>m.Provider==ModProvider.ModDb &&
+                    manualQueue.TryGetValue(m.Number,out var item) && item.Deferred).ToList();
+                if(deferred.Count>0 && await waitForModDb(4).ConfigureAwait(false))
+                    foreach(var mod in deferred) retryMods[mod.Number]=mod;
                 foreach(var mod in retryMods.Values.OrderBy(m=>m.Number))
                 {
                     token.ThrowIfCancellationRequested();
@@ -723,12 +760,15 @@ sealed class LiveInstaller
         if(journal.Warning!=null) outcome.Warnings.Add(journal.Warning);
         if (manualQueue.Count>0)
         {
+            outcome.BrowserVerification=provider.Challenge && manualQueue.Values.Any(m=>m.Deferred);
             var pending=Path.Combine(cacheDir,"pending-downloads.txt");
             Guard.AtomicWriteAllText(pending,String.Join(Environment.NewLine,outcome.ManualDownloads.Select(m=>
                 m.Name+" | "+m.FileName+" | "+(String.IsNullOrEmpty(m.ExpectedMd5)?"No published MD5":"MD5 "+m.ExpectedMd5)+" | "+m.Reason+" | "+m.Url)));
             outcome.Summary=installedCount+" installed, "+skippedCount+" already present, "+manualQueue.Values.Count(m=>!m.Deferred)+" failed, "+manualQueue.Values.Count(m=>m.Deferred)+" deferred."+
                 (provider.Paused ? " ModDB paused: "+provider.Reason : "")+
                 " Resume to use local archives or retry after the cooldown.";
+            if(outcome.BrowserVerification)
+                outcome.Summary=manualQueue.Count+" pending. ModDB requires browser verification. Import existing GAMMA downloads or use Standard mode in a separate folder.";
             progress(new LiveProgressEvent { StepIndex=4,Title="Setup paused",Detail=outcome.Summary,Percent=-1 });
             return outcome;
         }
